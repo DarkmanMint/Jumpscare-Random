@@ -36,6 +36,8 @@ constexpr const char *kIntervalKey = "interval";    // seconds between chance ro
 constexpr const char *kChanceKey = "chance";        // percent per roll
 constexpr const char *kEffectKey = "effectTime";    // seconds the effect lasts
 constexpr const char *kSwapKey = "swapRB";          // use if red shows up as blue
+constexpr const char *kDarkKey = "darkness";        // Springtrap: how black the screen gets (%)
+constexpr const char *kRedKey = "redStrength";      // Foxy: how strong the red is (%)
 
 constexpr int kRandom = 0;
 constexpr int kFoxy = 1;
@@ -89,7 +91,7 @@ pl::modmenu::DrawCommand rect(float x, float y, float w, float h, uint32_t color
 // ------------------------------------------------------------ saved settings
 // Plain "key=value" lines in <mod config dir>/jumpscare_settings.txt.
 struct SavedSettings {
-  int character = kRandom, interval = 30, chance = 20, effect = 15;
+  int character = kRandom, interval = 30, chance = 20, effect = 15, darkness = 80, redStrength = 85;
   bool swapRB = false;
 };
 
@@ -115,6 +117,8 @@ SavedSettings readSettings(const std::filesystem::path &path) {
     else if (key == kChanceKey) s.chance = std::clamp(parseInt(value, s.chance), 0, 100);
     else if (key == kEffectKey) s.effect = std::clamp(parseInt(value, s.effect), 5, 120);
     else if (key == kSwapKey) s.swapRB = parseBool(value, s.swapRB);
+    else if (key == kDarkKey) s.darkness = std::clamp(parseInt(value, s.darkness), 10, 100);
+    else if (key == kRedKey) s.redStrength = std::clamp(parseInt(value, s.redStrength), 10, 100);
   }
   return s;
 }
@@ -129,7 +133,9 @@ bool writeSettings(const std::filesystem::path &path, const SavedSettings &s) {
       << kIntervalKey << '=' << s.interval << '\n'
       << kChanceKey << '=' << s.chance << '\n'
       << kEffectKey << '=' << s.effect << '\n'
-      << kSwapKey << '=' << (s.swapRB ? "true" : "false") << '\n';
+      << kSwapKey << '=' << (s.swapRB ? "true" : "false") << '\n'
+      << kDarkKey << '=' << s.darkness << '\n'
+      << kRedKey << '=' << s.redStrength << '\n';
   return static_cast<bool>(out);
 }
 
@@ -166,6 +172,10 @@ public:
                     std::to_string(mChance.load()), "0", "100")
             .config(kEffectKey, "Effect time (seconds)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mEffect.load()), "5", "120")
+            .config(kDarkKey, "Springtrap darkness (%)", pl::modmenu::ConfigType::SliderInt,
+                    std::to_string(mDark.load()), "10", "100")
+            .config(kRedKey, "Foxy red strength (%)", pl::modmenu::ConfigType::SliderInt,
+                    std::to_string(mRed.load()), "10", "100")
             .config(kSwapKey, "Swap red/blue (if red looks blue)", pl::modmenu::ConfigType::Toggle,
                     mSwapRB ? "true" : "false")
             .onConfigChanged(onConfigChanged)
@@ -200,7 +210,7 @@ private:
   std::atomic_bool mActive{false};
   std::atomic_bool mRunning{false};
   std::atomic_bool mReset{false};
-  std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15};
+  std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15}, mDark{80}, mRed{85};
   std::atomic_bool mSwapRB{false};
   std::atomic<long long> mDirtyAtMs{0};  // 0 = nothing to save
   std::thread mWorker;
@@ -220,14 +230,14 @@ private:
   void loadSaved() {
     const SavedSettings s = readSettings(settingsPath());
     mChar = s.character; mInterval = s.interval; mChance = s.chance;
-    mEffect = s.effect; mSwapRB = s.swapRB;
+    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength;
   }
 
   void flushSettings() {
     if (mDirtyAtMs.exchange(0) == 0) return;
     SavedSettings s;
     s.character = mChar; s.interval = mInterval; s.chance = mChance;
-    s.effect = mEffect; s.swapRB = mSwapRB;
+    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed;
     if (!writeSettings(settingsPath(), s))
       getSelf().getLogger().warn("Could not save settings");
   }
@@ -262,6 +272,8 @@ private:
     else if (key == kChanceKey) mChance = std::clamp(parseInt(value, mChance.load()), 0, 100);
     else if (key == kEffectKey) mEffect = std::clamp(parseInt(value, mEffect.load()), 5, 120);
     else if (key == kSwapKey) mSwapRB = parseBool(value, mSwapRB.load());
+    else if (key == kDarkKey) mDark = std::clamp(parseInt(value, mDark.load()), 10, 100);
+    else if (key == kRedKey) mRed = std::clamp(parseInt(value, mRed.load()), 10, 100);
     else return;
     mDirtyAtMs = nowMs();
   }
@@ -328,12 +340,13 @@ private:
             const double leftMs = totalMs - sinceMs;
             if (chara == kSpringtrap) {
               // Instant black, hold, then fade back in over the last second.
-              const int alpha = leftMs >= kFadeMs ? 255 : static_cast<int>(255.0 * leftMs / kFadeMs);
+              const double maxAlpha = 255.0 * mDark.load() / 100.0;
+              const int alpha = leftMs >= kFadeMs ? static_cast<int>(maxAlpha) : static_cast<int>(maxAlpha * leftMs / kFadeMs);
               cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, alpha, 0, 0, 0)));
             } else {
               // Foxy: red light pulsing 1.5 times per second, fading out in the last second.
               const double pulse = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979 * 1.5 * sinceMs / 1000.0));
-              double strength = 20.0 + 150.0 * pulse;
+              double strength = (255.0 * mRed.load() / 100.0) * (0.6 + 0.4 * pulse);
               if (leftMs < kFadeMs) strength *= leftMs / kFadeMs;
               cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, static_cast<int>(strength), 255, 0, 0)));
             }

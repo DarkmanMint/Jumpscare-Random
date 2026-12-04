@@ -12,6 +12,8 @@
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
 
+#include "FontData.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -26,11 +28,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
 
 constexpr const char *kModuleId = "random_jumpscare.module";
+constexpr const char *kFontId = "rj_font";
 constexpr const char *kCharKey = "character";      // 0 = Random, 1 = Foxy, 2 = Springtrap
 constexpr const char *kIntervalKey = "interval";    // seconds between chance rolls
 constexpr const char *kChanceKey = "chance";        // percent per roll
@@ -86,6 +90,16 @@ uint32_t argb(bool swapRB, int a, int r, int g, int b) {
 pl::modmenu::DrawCommand rect(float x, float y, float w, float h, uint32_t color) {
   return {.type = pl::modmenu::DrawCommandType::RectFilled, .x = x, .y = y, .w = w, .h = h,
           .color = color};
+}
+
+pl::modmenu::DrawCommand label(float x, float y, float size, uint32_t color, std::string text) {
+  return {.type = pl::modmenu::DrawCommandType::Text, .x = x, .y = y, .color = color, .size = size,
+          .text = std::move(text), .fontId = kFontId};
+}
+
+std::string mmss(double ms) {
+  const int total = static_cast<int>(std::ceil(std::max(0.0, ms) / 1000.0));
+  return std::to_string(total / 60) + ":" + (total % 60 < 10 ? "0" : "") + std::to_string(total % 60);
 }
 
 // ------------------------------------------------------------ saved settings
@@ -185,6 +199,8 @@ public:
       return false;
     }
     getSelf().getLogger().info("Registered module");
+    if (!pl::modmenu::registerFont(kFontId, std::span<const unsigned char>(rjfont::kData, rjfont::kSize)))
+      getSelf().getLogger().warn("Could not register countdown font");
     startWorker();
     return true;
   }
@@ -354,6 +370,8 @@ private:
             const float frac = static_cast<float>(leftMs / totalMs);
             cmds.push_back(rect(20.f, 20.f, 600.f, 14.f, argb(swap, 120, 0, 0, 0)));
             cmds.push_back(rect(20.f, 20.f, 600.f * frac, 14.f, argb(swap, 255, 255, 255, 255)));
+            cmds.push_back(label(20.f, 42.f, 30.f, argb(swap, 255, 255, 255, 255),
+                                 std::string(chara == kSpringtrap ? "Springtrap " : "Foxy ") + mmss(leftMs)));
             break;
           }
         }

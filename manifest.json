@@ -1,0 +1,10 @@
+{
+  "type": "preload-native",
+  "name": "RandomJumpscare",
+  "author": "DarkMint",
+  "version": "0.1.0-step1",
+  "entry": "librandom_jumpscare.so",
+  "icon": "icon.png",
+  "overwrite_files": ["icon.png"],
+  "minecraft_versions": ["1.26.*"]
+}

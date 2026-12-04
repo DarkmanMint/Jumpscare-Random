@@ -10,9 +10,11 @@
 //   exactly like the Bad Apple mod, so no custom shaders are needed.
 // Step 2 will replace the placeholder with the real video clips + sound.
 #include <pl/Mod.hpp>
+#include <pl/Input.hpp>
 #include <pl/ModMenu.hpp>
 
 #include "FontData.h"
+#include "Survey.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +25,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <span>
 #include <string>
@@ -33,8 +36,11 @@
 
 namespace {
 
+namespace fs = std::filesystem;
+
 constexpr const char *kModuleId = "random_jumpscare.module";
 constexpr const char *kFontId = "rj_font";
+constexpr const char *kSurveyKey = "survey";        // debug switch, never saved
 constexpr const char *kCharKey = "character";      // 0 = Random, 1 = Foxy, 2 = Springtrap
 constexpr const char *kIntervalKey = "interval";    // seconds between chance rolls
 constexpr const char *kChanceKey = "chance";        // percent per roll
@@ -192,6 +198,8 @@ public:
                     std::to_string(mRed.load()), "10", "100")
             .config(kSwapKey, "Swap red/blue (if red looks blue)", pl::modmenu::ConfigType::Toggle,
                     mSwapRB ? "true" : "false")
+            .config(kSurveyKey, "Debug: input survey (writes input_survey.txt)",
+                    pl::modmenu::ConfigType::Toggle, "false")
             .onConfigChanged(onConfigChanged)
             .registerModule();
     if (!ok) {
@@ -201,6 +209,22 @@ public:
     getSelf().getLogger().info("Registered module");
     if (!pl::modmenu::registerFont(kFontId, std::span<const unsigned char>(rjfont::kData, rjfont::kSize)))
       getSelf().getLogger().warn("Could not register countdown font");
+    if (!mInputHooked.exchange(true)) {
+      pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
+        instance().logInput("KEY code=" + std::to_string(e.keyCode) + (e.isKeyDown ? " down" : " up"));
+        return false;  // survey only watches, never consumes
+      });
+      pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
+        if (e.action != 2)  // skip "move" so the file does not fill up while dragging
+          instance().logInput("TOUCH action=" + std::to_string(e.action) + " id=" + std::to_string(e.pointerId) +
+                              " x=" + std::to_string(static_cast<int>(e.x)) + " y=" + std::to_string(static_cast<int>(e.y)));
+        return false;
+      });
+      pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
+        instance().logInput("MOUSE button=" + std::to_string(e.button) + (e.isDown ? " down" : " up"));
+        return false;
+      });
+    }
     startWorker();
     return true;
   }
@@ -229,6 +253,11 @@ private:
   std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15}, mDark{80}, mRed{85};
   std::atomic_bool mSwapRB{false};
   std::atomic<long long> mDirtyAtMs{0};  // 0 = nothing to save
+  std::atomic_bool mSurvey{false};
+  std::atomic_bool mInputHooked{false};
+  std::mutex mSurveyMutex;
+  std::string mSurveyMsg;                 // shown on screen for a while after the survey
+  std::atomic<long long> mSurveyMsgUntil{0};
   std::thread mWorker;
 
   static void onModuleToggle(std::string_view id, bool enabled) {
@@ -281,8 +310,49 @@ private:
     getSelf().getLogger().info(enabled ? "Module enabled" : "Module disabled");
   }
 
+  fs::path surveyPath() { return settingsPath().parent_path() / "input_survey.txt"; }
+
+  void logInput(const std::string &line) {
+    if (!mSurvey) return;
+    std::lock_guard<std::mutex> lock(mSurveyMutex);
+    std::ofstream out(surveyPath(), std::ios::app);
+    if (out) out << line << '\n';
+  }
+
+  void runSurvey() {
+    std::thread([this] {
+      const fs::path path = surveyPath();
+      std::string err;
+      const std::string lib = survey::findMapPath("libminecraftpe.so");
+      std::vector<std::string> found;
+      if (lib.empty()) err = "libminecraftpe.so not found in /proc/self/maps";
+      else found = survey::scanExports(lib, {"key", "input", "touch", "mouse", "button", "gamepad", "controller", "android_app"}, err);
+      {
+        std::lock_guard<std::mutex> lock(mSurveyMutex);
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        std::ofstream out(path, std::ios::trunc);
+        out << "# Input survey. lib=" << lib << "\n# error=" << err << "\n# symbols=" << found.size() << "\n";
+        for (const auto &l : found) out << l << '\n';
+        out << "# --- live input log below: press E, Q, click left/right or tap the on-screen buttons, then send this file ---\n";
+      }
+      {
+        std::lock_guard<std::mutex> lock(mSurveyMutex);
+        mSurveyMsg = err.empty() ? "Survey saved: " + std::to_string(found.size()) + " symbols" : "Survey error: " + err;
+      }
+      mSurveyMsgUntil = nowMs() + 15000;
+      getSelf().getLogger().info("Input survey written");
+    }).detach();
+  }
+
   void handleConfig(std::string_view id, std::string_view key, std::string_view value) {
     if (id != kModuleId) return;
+    if (key == kSurveyKey) {
+      const bool on = parseBool(value, false);
+      mSurvey = on;
+      if (on) runSurvey();
+      return;
+    }
     if (key == kCharKey) mChar = parseCharacter(value, mChar.load());
     else if (key == kIntervalKey) mInterval = std::clamp(parseInt(value, mInterval.load()), 5, 300);
     else if (key == kChanceKey) mChance = std::clamp(parseInt(value, mChance.load()), 0, 100);
@@ -317,10 +387,10 @@ private:
         phase = Phase::Idle;
         phaseStart = clock::now();
       }
+      std::vector<pl::modmenu::DrawCommand> cmds;
       if (mActive) {
         const auto now = clock::now();
         const double sinceMs = std::chrono::duration<double, std::milli>(now - phaseStart).count();
-        std::vector<pl::modmenu::DrawCommand> cmds;
         const bool swap = mSwapRB.load();
 
         switch (phase) {
@@ -376,13 +446,22 @@ private:
           }
         }
 
-        if (!cmds.empty()) {
-          pl::modmenu::submitDrawCommands(kModuleId, cmds);
-          drawing = true;
-        } else if (drawing) {
-          clearOverlay();
-          drawing = false;
+      }
+
+      if (nowMs() < mSurveyMsgUntil.load()) {
+        std::string msg;
+        {
+          std::lock_guard<std::mutex> lock(mSurveyMutex);
+          msg = mSurveyMsg;
         }
+        cmds.push_back(rect(20.f, 80.f, 700.f, 70.f, argb(false, 190, 0, 0, 0)));
+        cmds.push_back(label(30.f, 90.f, 26.f, argb(false, 255, 255, 255, 255), msg));
+        cmds.push_back(label(30.f, 120.f, 20.f, argb(false, 255, 200, 200, 200), "File: input_survey.txt in the mod's config folder"));
+      }
+
+      if (!cmds.empty()) {
+        pl::modmenu::submitDrawCommands(kModuleId, cmds);
+        drawing = true;
       } else if (drawing) {
         clearOverlay();
         drawing = false;

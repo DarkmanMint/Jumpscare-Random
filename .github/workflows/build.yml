@@ -21,6 +21,17 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release
+      - name: Collect Levi headers (so the API can be read exactly)
+        run: |
+          mkdir -p headers_out
+          SRC=$(find build/_deps -maxdepth 1 -type d -name '*levilaunchroid*src*' | head -1)
+          echo "Levi sources at: $SRC"
+          if [ -n "$SRC" ]; then
+            find "$SRC" -type f \( -name '*.h' -o -name '*.hpp' \) -path '*preloader*' -print0 | xargs -0 -I{} cp --parents {} headers_out/ || true
+            find "$SRC" -type f -path '*preloader*' \( -name 'CMakeLists.txt' \) -exec cp --parents {} headers_out/ \; || true
+          fi
+          find headers_out -type f | head -80
+          cd headers_out && zip -r ../levi-headers.zip . || true
       - name: Package .levipack
         run: |
           mkdir -p dist/RandomJumpscare/config dist/RandomJumpscare/resources
@@ -48,3 +59,8 @@ jobs:
         with:
           name: RandomJumpscare-levipack
           path: dist/RandomJumpscare.levipack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: levi-headers
+          path: levi-headers.zip
+          if-no-files-found: warn

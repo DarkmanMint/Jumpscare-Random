@@ -1,0 +1,45 @@
+name: Build LeviPack
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            experimental: false
+          - abi: x86_64
+            experimental: true
+    # x86_64 (emulators on PC) is a bonus: if it fails, the phone build still counts.
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NDK and CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;28.2.13676358" "cmake;3.22.1"
+      - name: Configure and build
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+      - name: Package .levipack
+        run: |
+          mkdir -p dist/RandomJumpscare/config dist/RandomJumpscare/resources
+          cp manifest.json icon.png dist/RandomJumpscare/
+          cp config/config.json config/config.schema.json dist/RandomJumpscare/config/
+          cp build/librandom_jumpscare.so dist/RandomJumpscare/
+          cd dist
+          zip -r RandomJumpscare-${{ matrix.abi }}.levipack RandomJumpscare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RandomJumpscare-${{ matrix.abi }}
+          path: dist/RandomJumpscare-${{ matrix.abi }}.levipack

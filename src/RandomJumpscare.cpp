@@ -683,7 +683,8 @@ private:
   std::atomic_bool mSurvey{false};
   std::atomic_bool mInputHooked{false};
   std::mutex mSurveyMutex;
-  std::string mSurveyMsg;                 // shown on screen for a while after the survey
+  std::string mSurveyMsg, mSurveyPathsMsg;  // shown on screen for a while after the survey
+  std::vector<fs::path> mSurveyPaths;       // every place the file was written (the first one that works is enough)
   std::atomic<long long> mSurveyMsgUntil{0};
   std::thread mWorker;
 
@@ -742,33 +743,48 @@ private:
   void logInput(const std::string &line) {
     if (!mSurvey) return;
     std::lock_guard<std::mutex> lock(mSurveyMutex);
-    std::ofstream out(surveyPath(), std::ios::app);
-    if (out) out << line << '\n';
+    for (const auto &path : mSurveyPaths) {
+      std::ofstream out(path, std::ios::app);
+      if (out) out << line << '\n';
+    }
   }
 
   void runSurvey() {
     std::thread([this] {
-      const fs::path path = surveyPath();
       std::string err;
       const std::string lib = survey::findMapPath("libminecraftpe.so");
       std::vector<std::string> found;
       if (lib.empty()) err = "libminecraftpe.so not found in /proc/self/maps";
       else found = survey::scanExports(lib, {"key", "input", "touch", "mouse", "button", "gamepad", "controller", "android_app"}, err);
-      {
-        std::lock_guard<std::mutex> lock(mSurveyMutex);
+
+      std::string content = "# Input survey. lib=" + lib + "\n# error=" + err + "\n# symbols=" + std::to_string(found.size()) + "\n";
+      for (const auto &l : found) content += l + "\n";
+      content += "# --- live input log below: tap the on-screen buttons / press keys, then send this file ---\n";
+
+      // Try several places: the mod's config folder, and two folders a file manager can see.
+      const std::vector<fs::path> candidates = {
+          surveyPath(), fs::path("/storage/emulated/0/Download/input_survey.txt"), fs::path("/storage/emulated/0/input_survey.txt")};
+      std::vector<fs::path> written;
+      for (const auto &path : candidates) {
+        if (path.empty() || !path.has_parent_path()) continue;
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
         std::ofstream out(path, std::ios::trunc);
-        out << "# Input survey. lib=" << lib << "\n# error=" << err << "\n# symbols=" << found.size() << "\n";
-        for (const auto &l : found) out << l << '\n';
-        out << "# --- live input log below: press E, Q, click left/right or tap the on-screen buttons, then send this file ---\n";
+        if (!out) continue;
+        out << content;
+        if (out) written.push_back(path);
       }
+
+      std::string paths;
+      for (const auto &w : written) paths += (paths.empty() ? "" : "  |  ") + w.string();
       {
         std::lock_guard<std::mutex> lock(mSurveyMutex);
-        mSurveyMsg = err.empty() ? "Survey saved: " + std::to_string(found.size()) + " symbols" : "Survey error: " + err;
+        mSurveyPaths = written;
+        mSurveyMsg = err.empty() ? "Survey saved: " + std::to_string(found.size()) + " symbols" : "Survey note: " + err;
+        mSurveyPathsMsg = written.empty() ? "Could not write input_survey.txt anywhere" : paths;
       }
-      mSurveyMsgUntil = nowMs() + 15000;
-      getSelf().getLogger().info("Input survey written");
+      mSurveyMsgUntil = nowMs() + 30000;
+      getSelf().getLogger().info(written.empty() ? "Input survey: no writable location" : "Input survey written");
     }).detach();
   }
 
@@ -876,14 +892,18 @@ private:
       }
 
       if (nowMs() < mSurveyMsgUntil.load()) {
-        std::string msg;
+        std::string msg, where;
         {
           std::lock_guard<std::mutex> lock(mSurveyMutex);
           msg = mSurveyMsg;
+          where = mSurveyPathsMsg;
         }
-        cmds.push_back(rect(20.f, 80.f, 700.f, 70.f, argb(false, 190, 0, 0, 0)));
-        cmds.push_back(label(30.f, 90.f, 26.f, argb(false, 255, 255, 255, 255), msg));
-        cmds.push_back(label(30.f, 120.f, 20.f, argb(false, 255, 200, 200, 200), "File: input_survey.txt in the mod's config folder"));
+        cmds.push_back(rect(20.f, 80.f, 1500.f, 100.f, argb(false, 200, 0, 0, 0)));
+        cmds.push_back(label(30.f, 88.f, 26.f, argb(false, 255, 255, 255, 255), msg));
+        // The path can be long, so it is split over two lines.
+        const size_t cut = std::min<size_t>(where.size(), 95);
+        cmds.push_back(label(30.f, 120.f, 18.f, argb(false, 255, 200, 255, 200), where.substr(0, cut)));
+        if (where.size() > cut) cmds.push_back(label(30.f, 145.f, 18.f, argb(false, 255, 200, 255, 200), where.substr(cut)));
       }
 
       if (!cmds.empty()) {

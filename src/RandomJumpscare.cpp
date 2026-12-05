@@ -556,8 +556,10 @@ int swapKeyCode(int k) {
 
 // On-screen buttons that get blocked for touch players (fractions of the screen, measured on a
 // 1600x720 phone with the default layout): attack, jump, sneak.
-struct Zone { float cx, cy, r; };  // centre as fraction of width/height, radius as fraction of height
-constexpr Zone kZones[] = {{0.719f, 0.680f, 0.16f}, {0.900f, 0.667f, 0.16f}, {0.866f, 0.917f, 0.12f}};
+// The buttons are squares, so each zone is a square too: centre as fraction of width/height,
+// half-side as fraction of height (button size plus a small margin so the corners are covered).
+struct Zone { float cx, cy, r; };
+constexpr Zone kZones[] = {{0.720f, 0.669f, 0.158f}, {0.913f, 0.642f, 0.158f}, {0.866f, 0.915f, 0.089f}};
 
 // The game's JNI key entry point (hooked lazily, only if the "keyboard swap hook" switch is on).
 std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d);
@@ -845,7 +847,7 @@ public:
       const float w = size.width > 0 ? size.width : 1600.f, h = size.height > 0 ? size.height : 720.f;
       for (const auto &z : kZones) {
         const float dx = e.x - z.cx * w, dy = e.y - z.cy * h, r = z.r * h;
-        if (dx * dx + dy * dy <= r * r) {
+        if (std::fabs(dx) <= r && std::fabs(dy) <= r) {
           mBlocked[id] = true;
           return true;
         }

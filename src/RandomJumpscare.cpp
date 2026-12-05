@@ -10,7 +10,10 @@
 //   exactly like the Bad Apple mod, so no custom shaders are needed.
 // Step 2 will replace the placeholder with the real video clips + sound.
 #include <pl/Mod.hpp>
+#include <dlfcn.h>
+
 #include <pl/Input.hpp>
+#include <pl/memory/Hook.hpp>
 #include <pl/ModMenu.hpp>
 
 
@@ -468,6 +471,7 @@ namespace fs = std::filesystem;
 constexpr const char *kModuleId = "random_jumpscare.module";
 constexpr const char *kFontId = "rj_font";
 constexpr const char *kSurveyKey = "survey";        // debug switch, never saved
+constexpr const char *kKeyHookKey = "keyHook";      // allow the keyboard-swap hook (test it first)
 constexpr const char *kCharKey = "character";      // 0 = Random, 1 = Foxy, 2 = Springtrap
 constexpr const char *kIntervalKey = "interval";    // seconds between chance rolls
 constexpr const char *kChanceKey = "chance";        // percent per roll
@@ -479,6 +483,7 @@ constexpr const char *kRedKey = "redStrength";      // Foxy: how strong the red 
 constexpr int kRandom = 0;
 constexpr int kFoxy = 1;
 constexpr int kSpringtrap = 2;
+constexpr int kDarkman = 3;
 
 constexpr double kScareMs = 1500.0;  // placeholder jumpscare length (step 2: the real clip)
 constexpr double kFadeMs = 1000.0;   // Springtrap fade-back-in
@@ -503,12 +508,13 @@ int parseCharacter(std::string_view v, int fallback) {
   const std::string t(v);
   if (t.find("Foxy") != std::string::npos) return kFoxy;
   if (t.find("Springtrap") != std::string::npos) return kSpringtrap;
+  if (t.find("Darkman") != std::string::npos) return kDarkman;
   if (t.find("Random") != std::string::npos) return kRandom;
   const char *p = t.c_str();
   char *end = nullptr;
   const long n = std::strtol(p, &end, 10);
   if (end == p || *end != '\0') return fallback;
-  return static_cast<int>(std::clamp<long>(n, 0, 2));
+  return static_cast<int>(std::clamp<long>(n, 0, 3));
 }
 
 // ARGB colour. If red looks blue in game, turn on "Swap red/blue" in the menu.
@@ -535,11 +541,33 @@ std::string mmss(double ms) {
   return std::to_string(total / 60) + ":" + (total % 60 < 10 ? "0" : "") + std::to_string(total % 60);
 }
 
+// Android key codes that get swapped for keyboard players: E<->Q, W<->S, A<->D.
+int swapKeyCode(int k) {
+  switch (k) {
+    case 33: return 45;  // E -> Q
+    case 45: return 33;  // Q -> E
+    case 51: return 47;  // W -> S
+    case 47: return 51;  // S -> W
+    case 29: return 32;  // A -> D
+    case 32: return 29;  // D -> A
+    default: return k;
+  }
+}
+
+// On-screen buttons that get blocked for touch players (fractions of the screen, measured on a
+// 1600x720 phone with the default layout): attack, jump, sneak.
+struct Zone { float cx, cy, r; };  // centre as fraction of width/height, radius as fraction of height
+constexpr Zone kZones[] = {{0.719f, 0.680f, 0.16f}, {0.900f, 0.667f, 0.16f}, {0.866f, 0.917f, 0.12f}};
+
+// The game's JNI key entry point (hooked lazily, only if the "keyboard swap hook" switch is on).
+std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d);
+std::uint64_t (*gKeyOrig)(void *, void *, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t) = nullptr;
+
 // ------------------------------------------------------------ saved settings
 // Plain "key=value" lines in <mod config dir>/jumpscare_settings.txt.
 struct SavedSettings {
   int character = kRandom, interval = 30, chance = 20, effect = 15, darkness = 80, redStrength = 85;
-  bool swapRB = false;
+  bool swapRB = false, keyHook = false;
 };
 
 std::filesystem::path settingsPath() {
@@ -559,11 +587,12 @@ SavedSettings readSettings(const std::filesystem::path &path) {
     if (eq == std::string::npos) continue;
     const std::string key = line.substr(0, eq);
     const std::string value = line.substr(eq + 1);
-    if (key == kCharKey) s.character = std::clamp(parseInt(value, s.character), 0, 2);
+    if (key == kCharKey) s.character = std::clamp(parseInt(value, s.character), 0, 3);
     else if (key == kIntervalKey) s.interval = std::clamp(parseInt(value, s.interval), 5, 300);
     else if (key == kChanceKey) s.chance = std::clamp(parseInt(value, s.chance), 0, 100);
     else if (key == kEffectKey) s.effect = std::clamp(parseInt(value, s.effect), 5, 120);
     else if (key == kSwapKey) s.swapRB = parseBool(value, s.swapRB);
+    else if (key == kKeyHookKey) s.keyHook = parseBool(value, s.keyHook);
     else if (key == kDarkKey) s.darkness = std::clamp(parseInt(value, s.darkness), 10, 100);
     else if (key == kRedKey) s.redStrength = std::clamp(parseInt(value, s.redStrength), 10, 100);
   }
@@ -581,6 +610,7 @@ bool writeSettings(const std::filesystem::path &path, const SavedSettings &s) {
       << kChanceKey << '=' << s.chance << '\n'
       << kEffectKey << '=' << s.effect << '\n'
       << kSwapKey << '=' << (s.swapRB ? "true" : "false") << '\n'
+      << kKeyHookKey << '=' << (s.keyHook ? "true" : "false") << '\n'
       << kDarkKey << '=' << s.darkness << '\n'
       << kRedKey << '=' << s.redStrength << '\n';
   return static_cast<bool>(out);
@@ -612,7 +642,7 @@ public:
             .defaultEnabled(false)
             .onToggle(onModuleToggle)
             .config(kCharKey, "Character", pl::modmenu::ConfigType::Radio,
-                    std::to_string(mChar.load()), "Random,Foxy,Springtrap")
+                    std::to_string(mChar.load()), "Random,Foxy,Springtrap,DarkmanMint")
             .config(kIntervalKey, "Check every (seconds)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mInterval.load()), "5", "300")
             .config(kChanceKey, "Chance per check (%)", pl::modmenu::ConfigType::SliderInt,
@@ -625,6 +655,8 @@ public:
                     std::to_string(mRed.load()), "10", "100")
             .config(kSwapKey, "Swap red/blue (if red looks blue)", pl::modmenu::ConfigType::Toggle,
                     mSwapRB ? "true" : "false")
+            .config(kKeyHookKey, "Keyboard key swap (experimental)", pl::modmenu::ConfigType::Toggle,
+                    mKeyHook ? "true" : "false")
             .config(kSurveyKey, "Debug: input survey (writes input_survey.txt)",
                     pl::modmenu::ConfigType::Toggle, "false")
             .onConfigChanged(onConfigChanged)
@@ -642,14 +674,14 @@ public:
         return false;  // survey only watches, never consumes
       });
       pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
-        if (e.action != 2)  // skip "move" so the file does not fill up while dragging
+        if (e.action != 2)  // skip "move" so the survey file does not fill up while dragging
           instance().logInput("TOUCH action=" + std::to_string(e.action) + " id=" + std::to_string(e.pointerId) +
                               " x=" + std::to_string(static_cast<int>(e.x)) + " y=" + std::to_string(static_cast<int>(e.y)));
-        return false;
+        return instance().shouldBlockTouch(e);  // true = the game never sees this touch
       });
       pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
         instance().logInput("MOUSE button=" + std::to_string(e.button) + (e.isDown ? " down" : " up"));
-        return false;
+        return instance().mScramble.load();  // mouse clicks cannot be swapped, so they are blocked
       });
     }
     startWorker();
@@ -675,10 +707,17 @@ public:
 private:
   ll::mod::NativeMod &mSelf;
   std::atomic_bool mActive{false};
+public:
+  std::atomic_bool mScramble{false};      // DarkmanMint effect is running: keys swapped, buttons blocked
+private:
   std::atomic_bool mRunning{false};
   std::atomic_bool mReset{false};
   std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15}, mDark{80}, mRed{85};
   std::atomic_bool mSwapRB{false};
+  std::atomic_bool mKeyHook{false};       // user allows the keyboard-swap hook
+  std::atomic_bool mKeyHookTried{false};
+  std::atomic_bool mKeyHooked{false};
+  std::atomic_bool mBlocked[10] = {};     // touch pointers whose press started on a blocked button
   std::atomic<long long> mDirtyAtMs{0};  // 0 = nothing to save
   std::atomic_bool mSurvey{false};
   std::atomic_bool mInputHooked{false};
@@ -703,14 +742,14 @@ private:
   void loadSaved() {
     const SavedSettings s = readSettings(settingsPath());
     mChar = s.character; mInterval = s.interval; mChance = s.chance;
-    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength;
+    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength; mKeyHook = s.keyHook;
   }
 
   void flushSettings() {
     if (mDirtyAtMs.exchange(0) == 0) return;
     SavedSettings s;
     s.character = mChar; s.interval = mInterval; s.chance = mChance;
-    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed;
+    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.keyHook = mKeyHook;
     if (!writeSettings(settingsPath(), s))
       getSelf().getLogger().warn("Could not save settings");
   }
@@ -732,6 +771,7 @@ private:
       mActive = true;
     } else {
       mActive = false;
+      mScramble = false;
       mReset = true;
       clearOverlay();
     }
@@ -788,6 +828,72 @@ private:
     }).detach();
   }
 
+  // Touch players: while the effect runs, presses that start on the attack / jump / sneak buttons are eaten.
+public:
+  bool shouldBlockTouch(const pl::input::TouchEvent &e) {
+    const int id = e.pointerId;
+    const bool valid = id >= 0 && id < 10;
+    if (!mScramble) {
+      if (valid) mBlocked[id] = false;
+      return false;
+    }
+    if (!valid) return false;
+    const bool down = e.action == 0 || e.action == 5;
+    const bool up = e.action == 1 || e.action == 6 || e.action == 3;
+    if (down) {
+      const auto size = pl::modmenu::getHudSurfaceSize();
+      const float w = size.width > 0 ? size.width : 1600.f, h = size.height > 0 ? size.height : 720.f;
+      for (const auto &z : kZones) {
+        const float dx = e.x - z.cx * w, dy = e.y - z.cy * h, r = z.r * h;
+        if (dx * dx + dy * dy <= r * r) {
+          mBlocked[id] = true;
+          return true;
+        }
+      }
+      mBlocked[id] = false;
+      return false;
+    }
+    if (mBlocked[id]) {
+      if (up) mBlocked[id] = false;
+      return true;
+    }
+    return false;
+  }
+
+  // Keyboard players: called from the game's key function. Returns the (possibly swapped) arguments.
+  void rewriteKeyArgs(std::uint64_t &a, std::uint64_t &b, std::uint64_t c) {
+    static std::atomic_int logged{0};
+    if (mSurvey && logged.fetch_add(1) < 40)
+      logInput("KEYHANDLER a=" + std::to_string(static_cast<long long>(a)) + " b=" + std::to_string(static_cast<long long>(b)) +
+               " c=" + std::to_string(static_cast<long long>(c)));
+    if (!mScramble) return;
+    const int lo0 = static_cast<int>(a & 0xFFFFFFFFu), lo1 = static_cast<int>(b & 0xFFFFFFFFu);
+    // The key code is one of the first two numbers, the other one is the action (0, 1 or 2).
+    if (swapKeyCode(lo0) != lo0 && lo1 >= 0 && lo1 <= 2)
+      a = (a & ~0xFFFFFFFFull) | static_cast<std::uint32_t>(swapKeyCode(lo0));
+    else if (swapKeyCode(lo1) != lo1 && lo0 >= 0 && lo0 <= 2)
+      b = (b & ~0xFFFFFFFFull) | static_cast<std::uint32_t>(swapKeyCode(lo1));
+  }
+
+private:
+  void installKeyHook() {
+    if (mKeyHookTried.exchange(true)) return;
+    const char *name = "Java_com_mojang_minecraftpe_MainActivity_nativeKeyHandler";
+    void *target = dlsym(RTLD_DEFAULT, name);
+    if (!target) {
+      void *lib = dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD);
+      if (lib) target = dlsym(lib, name);
+    }
+    if (!target) {
+      getSelf().getLogger().warn("Key swap: nativeKeyHandler not found");
+      return;
+    }
+    const int rc = pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(target), reinterpret_cast<pl::memory::FuncPtr>(&keyDetour),
+                                    reinterpret_cast<pl::memory::FuncPtr *>(&gKeyOrig));
+    mKeyHooked = rc == 0 && gKeyOrig != nullptr;
+    getSelf().getLogger().info(mKeyHooked ? "Key swap hook installed" : "Key swap hook failed");
+  }
+
   void handleConfig(std::string_view id, std::string_view key, std::string_view value) {
     if (id != kModuleId) return;
     if (key == kSurveyKey) {
@@ -801,6 +907,7 @@ private:
     else if (key == kChanceKey) mChance = std::clamp(parseInt(value, mChance.load()), 0, 100);
     else if (key == kEffectKey) mEffect = std::clamp(parseInt(value, mEffect.load()), 5, 120);
     else if (key == kSwapKey) mSwapRB = parseBool(value, mSwapRB.load());
+    else if (key == kKeyHookKey) mKeyHook = parseBool(value, mKeyHook.load());
     else if (key == kDarkKey) mDark = std::clamp(parseInt(value, mDark.load()), 10, 100);
     else if (key == kRedKey) mRed = std::clamp(parseInt(value, mRed.load()), 10, 100);
     else return;
@@ -815,6 +922,7 @@ private:
   void stopWorker() {
     if (!mRunning.exchange(false)) return;
     if (mWorker.joinable()) mWorker.join();
+    mScramble = false;  // never leave keys swapped / buttons blocked behind
   }
 
   void workerLoop() {
@@ -843,7 +951,7 @@ private:
               const int roll = std::uniform_int_distribution<int>(1, 100)(rng);
               if (roll <= mChance.load()) {
                 const int pick = mChar.load();
-                chara = pick == kRandom ? std::uniform_int_distribution<int>(kFoxy, kSpringtrap)(rng) : pick;
+                chara = pick == kRandom ? std::uniform_int_distribution<int>(kFoxy, kDarkman)(rng) : pick;
                 phase = Phase::Scare;
               }
             }
@@ -872,6 +980,14 @@ private:
               const double maxAlpha = 255.0 * mDark.load() / 100.0;
               const int alpha = leftMs >= kFadeMs ? static_cast<int>(maxAlpha) : static_cast<int>(maxAlpha * leftMs / kFadeMs);
               cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, alpha, 0, 0, 0)));
+            } else if (chara == kDarkman) {
+              // DarkmanMint: no colour change; the blocked on-screen buttons are shaded so the player can see them.
+              const float w = pl::modmenu::getHudSurfaceSize().width > 0 ? pl::modmenu::getHudSurfaceSize().width : 1600.f;
+              const float h = pl::modmenu::getHudSurfaceSize().height > 0 ? pl::modmenu::getHudSurfaceSize().height : 720.f;
+              for (const auto &z : kZones) {
+                const float r = z.r * h;
+                cmds.push_back(rect(z.cx * w - r, z.cy * h - r, 2.f * r, 2.f * r, argb(swap, 110, 0, 0, 0)));
+              }
             } else {
               // Foxy: red light pulsing 1.5 times per second, fading out in the last second.
               const double pulse = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979 * 1.5 * sinceMs / 1000.0));
@@ -884,11 +1000,17 @@ private:
             cmds.push_back(rect(20.f, 20.f, 600.f, 14.f, argb(swap, 120, 0, 0, 0)));
             cmds.push_back(rect(20.f, 20.f, 600.f * frac, 14.f, argb(swap, 255, 255, 255, 255)));
             cmds.push_back(label(20.f, 42.f, 30.f, argb(swap, 255, 255, 255, 255),
-                                 std::string(chara == kSpringtrap ? "Springtrap " : "Foxy ") + mmss(leftMs)));
+                                 std::string(chara == kSpringtrap ? "Springtrap " : chara == kDarkman ? "DarkmanMint " : "Foxy ") + mmss(leftMs)));
             break;
           }
         }
 
+      }
+
+      {
+        const bool scramble = mActive && phase == Phase::Effect && chara == kDarkman;
+        mScramble = scramble;
+        if (scramble && mKeyHook && !mKeyHookTried) installKeyHook();
       }
 
       if (nowMs() < mSurveyMsgUntil.load()) {
@@ -918,6 +1040,11 @@ private:
     }
   }
 };
+
+std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d) {
+  JumpscareMod::instance().rewriteKeyArgs(a, b, c);
+  return gKeyOrig ? gKeyOrig(env, thiz, a, b, c, d) : 0;
+}
 
 } // namespace
 

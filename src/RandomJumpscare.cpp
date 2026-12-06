@@ -549,18 +549,40 @@ std::string mmss(double ms) {
   return std::to_string(total / 60) + ":" + (total % 60 < 10 ? "0" : "") + std::to_string(total % 60);
 }
 
-// Android key codes that get swapped for keyboard players: E<->Q, W<->S, A<->D.
-int swapKeyCode(int k) {
+// BEGIN keyfilter
+// Keys that get blocked for keyboard players: W A S D, Space, E, Q, F and both Ctrl keys.
+inline bool isBlockedKey(int k) {
   switch (k) {
-    case 33: return 45;  // E -> Q
-    case 45: return 33;  // Q -> E
-    case 51: return 47;  // W -> S
-    case 47: return 51;  // S -> W
-    case 29: return 32;  // A -> D
-    case 32: return 29;  // D -> A
-    default: return k;
+    case 51: case 29: case 47: case 32:  // W A S D
+    case 62:                             // Space
+    case 33: case 45: case 34:           // E Q F
+    case 113: case 114:                  // left / right Ctrl
+      return true;
+    default:
+      return false;
   }
 }
+
+// Decides, for every key the game receives, whether it is swallowed. The game's key function gets
+// (keyCode, action) where action 0 = pressed and 1 = released (confirmed from a real survey log).
+// A swallowed press always has its release swallowed too, and a key that was already held when the
+// effect began is still released normally, so no key is ever left "stuck" down in the game.
+struct KeyFilter {
+  std::atomic_bool blockedDown[400] = {};
+  bool shouldSwallow(bool scramble, std::uint64_t a, std::uint64_t b) {
+    const int key = static_cast<int>(a & 0xFFFFFFFFu), action = static_cast<int>(b & 0xFFFFFFFFu);
+    if (key <= 0 || key >= 400 || (action != 0 && action != 1)) return false;
+    if (action == 0) {
+      if (scramble && isBlockedKey(key)) {
+        blockedDown[key] = true;
+        return true;
+      }
+      return false;
+    }
+    return blockedDown[key].exchange(false);
+  }
+};
+// END keyfilter
 
 // On-screen buttons that get blocked for touch players (fractions of the screen, measured on a
 // 1600x720 phone with the default layout): attack, jump, sneak.
@@ -806,7 +828,7 @@ using GLboolean = unsigned char;
 using GLchar = char;
 
 constexpr GLenum TEXTURE_2D = 0x0DE1, RGBA = 0x1908, UNSIGNED_BYTE = 0x1401, TEXTURE_MIN_FILTER = 0x2801,
-                 TEXTURE_MAG_FILTER = 0x2800, NEAREST = 0x2600, TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803,
+                 TEXTURE_MAG_FILTER = 0x2800, LINEAR = 0x2601, TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803,
                  CLAMP_TO_EDGE = 0x812F, FRAMEBUFFER = 0x8D40, READ_FRAMEBUFFER = 0x8CA8, DRAW_FRAMEBUFFER = 0x8CA9,
                  DRAW_FRAMEBUFFER_BINDING = 0x8CA6, READ_FRAMEBUFFER_BINDING = 0x8CAA, VERTEX_SHADER = 0x8B31,
                  FRAGMENT_SHADER = 0x8B30, COMPILE_STATUS = 0x8B81, LINK_STATUS = 0x8B82, CURRENT_PROGRAM = 0x8B8D,
@@ -883,9 +905,21 @@ void main() {
   vec3 r = c;
   if (uMode == 1) r = vec3(l);
   else if (uMode == 2) r = vec3(1.0) - c;
-  else if (uMode == 3) r = vec3(0.0);
+  else if (uMode == 3) {
+    // blinding motion blur: streaks toward the centre plus a sideways smear, then over-exposed
+    vec2 d = vec2(0.5) - vUv;
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < 12; i++) {
+      float t = float(i) / 11.0;
+      vec2 off = d * (t * 0.45 * uAmount) + vec2((t - 0.5) * 0.10 * uAmount, 0.0);
+      acc += texture(uTex, vUv + off).rgb;
+    }
+    acc /= 12.0;
+    r = acc * (1.0 + 1.6 * uAmount) + vec3(0.30 * uAmount);
+  }
   else if (uMode == 4) r = vec3(0.30 + 0.70 * l, 0.12 * l, 0.08 * l);
-  oColor = vec4(mix(c, r, uAmount), 1.0);
+  float k = (uMode == 3) ? min(1.0, uAmount * 1.4) : uAmount;
+  oColor = vec4(mix(c, clamp(r, 0.0, 1.0), k), 1.0);
 })";
 
 // Draws the effect over the current default framebuffer. All GL state it touches is put back afterwards.
@@ -925,8 +959,8 @@ public:
     g.BindSampler(0, 0);
     if (w != mW || h != mH) {
       g.TexImage2D(TEXTURE_2D, 0, static_cast<GLint>(RGBA), w, h, 0, RGBA, UNSIGNED_BYTE, nullptr);
-      g.TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(NEAREST));
-      g.TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(NEAREST));
+      g.TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(LINEAR));
+      g.TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(LINEAR));
       g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, static_cast<GLint>(CLAMP_TO_EDGE));
       g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, static_cast<GLint>(CLAMP_TO_EDGE));
       mW = w;
@@ -1162,13 +1196,13 @@ public:
                     std::to_string(mChance.load()), "0", "100")
             .config(kEffectKey, "Effect time (seconds)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mEffect.load()), "5", "120")
-            .config(kDarkKey, "Springtrap darkness (%)", pl::modmenu::ConfigType::SliderInt,
+            .config(kDarkKey, "Springtrap blur & glare (%)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mDark.load()), "10", "100")
             .config(kRedKey, "Foxy red strength (%)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mRed.load()), "10", "100")
             .config(kSwapKey, "Swap red/blue (if red looks blue)", pl::modmenu::ConfigType::Toggle,
                     mSwapRB ? "true" : "false")
-            .config(kKeyHookKey, "Keyboard key swap (experimental)", pl::modmenu::ConfigType::Toggle,
+            .config(kKeyHookKey, "Keyboard key block (experimental)", pl::modmenu::ConfigType::Toggle,
                     mKeyHook ? "true" : "false")
             .config(kGlKey, "GL screen effects (experimental)", pl::modmenu::ConfigType::Toggle,
                     mGl ? "true" : "false")
@@ -1224,7 +1258,8 @@ private:
   ll::mod::NativeMod &mSelf;
   std::atomic_bool mActive{false};
 public:
-  std::atomic_bool mScramble{false};      // DarkmanMint effect is running: keys swapped, buttons blocked
+  std::atomic_bool mScramble{false};      // DarkmanMint effect is running: keys, clicks and buttons blocked
+  KeyFilter mKeys;
 private:
   std::atomic_bool mRunning{false};
   std::atomic_bool mReset{false};
@@ -1416,19 +1451,13 @@ public:
     return false;
   }
 
-  // Keyboard players: called from the game's key function. Returns the (possibly swapped) arguments.
-  void rewriteKeyArgs(std::uint64_t &a, std::uint64_t &b, std::uint64_t c) {
+  // Keyboard players: called from the game's key function. true = the game never sees this key event.
+  bool filterKey(std::uint64_t a, std::uint64_t b, std::uint64_t c) {
     static std::atomic_int logged{0};
     if (mSurvey && logged.fetch_add(1) < 40)
       logInput("KEYHANDLER a=" + std::to_string(static_cast<long long>(a)) + " b=" + std::to_string(static_cast<long long>(b)) +
                " c=" + std::to_string(static_cast<long long>(c)));
-    if (!mScramble) return;
-    const int lo0 = static_cast<int>(a & 0xFFFFFFFFu), lo1 = static_cast<int>(b & 0xFFFFFFFFu);
-    // The key code is one of the first two numbers, the other one is the action (0, 1 or 2).
-    if (swapKeyCode(lo0) != lo0 && lo1 >= 0 && lo1 <= 2)
-      a = (a & ~0xFFFFFFFFull) | static_cast<std::uint32_t>(swapKeyCode(lo0));
-    else if (swapKeyCode(lo1) != lo1 && lo0 >= 0 && lo0 <= 2)
-      b = (b & ~0xFFFFFFFFull) | static_cast<std::uint32_t>(swapKeyCode(lo1));
+    return mKeys.shouldSwallow(mScramble, a, b);
   }
 
 private:
@@ -1597,11 +1626,11 @@ private:
             const double leftMs = totalMs - sinceMs;
             const bool useGl = mGl.load() && glfx::alive();  // the real thing, if the hook is really running
             if (chara == kSpringtrap) {
-              // Instant black, hold, then fade back in over the last second.
-              const double maxAlpha = 255.0 * mDark.load() / 100.0;
-              const int alpha = leftMs >= kFadeMs ? static_cast<int>(maxAlpha) : static_cast<int>(maxAlpha * leftMs / kFadeMs);
-              if (useGl) { glMode = 3; glAmt = alpha * 100 / 255; }
-              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, alpha, 0, 0, 0)));
+              // Springtrap: blinding motion blur at full strength, easing off over the last 1.5 seconds.
+              const double ease = leftMs >= 1.5 * kFadeMs ? 1.0 : leftMs / (1.5 * kFadeMs);
+              const int pct = static_cast<int>(mDark.load() * ease);
+              if (useGl) { glMode = 3; glAmt = pct; }
+              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, pct * 200 / 100, 255, 255, 255)));  // white glare only
             } else if (chara == kPuppet) {
               // The Puppet: washed-out grey veil for now (a true black-and-white screen needs the GL step).
               if (useGl) { glMode = 1; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
@@ -1675,7 +1704,7 @@ private:
 };
 
 std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d) {
-  JumpscareMod::instance().rewriteKeyArgs(a, b, c);
+  if (JumpscareMod::instance().filterKey(a, b, c)) return 0;  // blocked key: the game is not told
   return gKeyOrig ? gKeyOrig(env, thiz, a, b, c, d) : 0;
 }
 

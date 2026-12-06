@@ -492,7 +492,8 @@ constexpr int kPuppet = 4;
 constexpr int kJudy = 5;
 
 constexpr double kScareMs = 1500.0;  // placeholder jumpscare length (step 2: the real clip)
-constexpr double kFadeMs = 1000.0;   // Springtrap fade-back-in
+constexpr double kFadeMs = 1000.0;
+constexpr double kBlurRampMs = 2500.0;  // Springtrap: how slowly the blur builds up   // Springtrap fade-back-in
 
 bool parseBool(std::string_view v, bool fallback) {
   if (v == "true" || v == "1" || v == "on") return true;
@@ -550,30 +551,21 @@ std::string mmss(double ms) {
 }
 
 // BEGIN keyfilter
-// Keys that get blocked for keyboard players: W A S D, Space, E, Q, F and both Ctrl keys.
-inline bool isBlockedKey(int k) {
-  switch (k) {
-    case 51: case 29: case 47: case 32:  // W A S D
-    case 62:                             // Space
-    case 33: case 45: case 34:           // E Q F
-    case 113: case 114:                  // left / right Ctrl
-      return true;
-    default:
-      return false;
-  }
-}
-
 // Decides, for every key the game receives, whether it is swallowed. The game's key function gets
 // (keyCode, action) where action 0 = pressed and 1 = released (confirmed from a real survey log).
-// A swallowed press always has its release swallowed too, and a key that was already held when the
-// effect began is still released normally, so no key is ever left "stuck" down in the game.
+// Only the keys picked for this round (setBlocked) are blocked. A swallowed press always has its release
+// swallowed too, and a key that was already held when the effect began is still released normally,
+// so no key is ever left "stuck" down in the game.
 struct KeyFilter {
+  std::atomic_bool blocked[400] = {};
   std::atomic_bool blockedDown[400] = {};
+  void clearBlocked() { for (auto &b : blocked) b = false; }
+  void setBlocked(int key) { if (key > 0 && key < 400) blocked[key] = true; }
   bool shouldSwallow(bool scramble, std::uint64_t a, std::uint64_t b) {
     const int key = static_cast<int>(a & 0xFFFFFFFFu), action = static_cast<int>(b & 0xFFFFFFFFu);
     if (key <= 0 || key >= 400 || (action != 0 && action != 1)) return false;
     if (action == 0) {
-      if (scramble && isBlockedKey(key)) {
+      if (scramble && blocked[key]) {
         blockedDown[key] = true;
         return true;
       }
@@ -588,8 +580,19 @@ struct KeyFilter {
 // 1600x720 phone with the default layout): attack, jump, sneak.
 // The buttons are squares, so each zone is a square too: centre as fraction of width/height,
 // half-side as fraction of height (button size plus a small margin so the corners are covered).
-struct Zone { float cx, cy, r; };
-constexpr Zone kZones[] = {{0.720f, 0.669f, 0.158f}, {0.913f, 0.642f, 0.158f}, {0.866f, 0.915f, 0.089f}};
+struct Zone { float cx, cy, r; const char *name; };
+// 0 = attack, 1 = jump, 2 = sneak, 3..11 = hotbar slots 1..9 (hotbar measured on the same 1600x720 phone).
+constexpr int kZoneCount = 12;
+constexpr Zone kZones[kZoneCount] = {
+    {0.720f, 0.669f, 0.158f, "Attack"}, {0.913f, 0.642f, 0.158f, "Jump"}, {0.866f, 0.915f, 0.089f, "Sneak"},
+    {0.3319f, 0.9486f, 0.040f, "1"}, {0.3694f, 0.9486f, 0.040f, "2"}, {0.4069f, 0.9486f, 0.040f, "3"},
+    {0.4444f, 0.9486f, 0.040f, "4"}, {0.4819f, 0.9486f, 0.040f, "5"}, {0.5194f, 0.9486f, 0.040f, "6"},
+    {0.5569f, 0.9486f, 0.040f, "7"}, {0.5944f, 0.9486f, 0.040f, "8"}, {0.6319f, 0.9486f, 0.040f, "9"}};
+
+// Keyboard keys that can be picked (Android key codes); Ctrl covers both the left and the right key.
+struct KeyGroup { const char *name; int a, b; };
+constexpr KeyGroup kKeyGroups[] = {{"W", 51, 0}, {"A", 29, 0}, {"S", 47, 0}, {"D", 32, 0}, {"Space", 62, 0},
+                                   {"E", 33, 0}, {"Q", 45, 0}, {"F", 34, 0}, {"Ctrl", 113, 114}};
 
 // The game's JNI key entry point (hooked lazily, only if the "keyboard swap hook" switch is on).
 std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d);
@@ -832,7 +835,7 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, RGBA = 0x1908, UNSIGNED_BYTE = 0x1401, TEX
                  CLAMP_TO_EDGE = 0x812F, FRAMEBUFFER = 0x8D40, READ_FRAMEBUFFER = 0x8CA8, DRAW_FRAMEBUFFER = 0x8CA9,
                  DRAW_FRAMEBUFFER_BINDING = 0x8CA6, READ_FRAMEBUFFER_BINDING = 0x8CAA, VERTEX_SHADER = 0x8B31,
                  FRAGMENT_SHADER = 0x8B30, COMPILE_STATUS = 0x8B81, LINK_STATUS = 0x8B82, CURRENT_PROGRAM = 0x8B8D,
-                 ACTIVE_TEXTURE = 0x84E0, TEXTURE0 = 0x84C0, TEXTURE_BINDING_2D = 0x8069, SAMPLER_BINDING = 0x8919,
+                 ACTIVE_TEXTURE = 0x84E0, TEXTURE0 = 0x84C0, TEXTURE1 = 0x84C1, TEXTURE_BINDING_2D = 0x8069, SAMPLER_BINDING = 0x8919,
                  VERTEX_ARRAY_BINDING = 0x85B5, VIEWPORT = 0x0BA2, COLOR_WRITEMASK = 0x0C23, TRIANGLES = 0x0004,
                  BLEND = 0x0BE2, DEPTH_TEST = 0x0B71, SCISSOR_TEST = 0x0C11, CULL_FACE = 0x0B44,
                  STENCIL_TEST = 0x0B90, SAMPLE_ALPHA_TO_COVERAGE = 0x809E;
@@ -875,6 +878,7 @@ struct Gl {
 // What the worker thread asks for (0 = off, 1 = grayscale, 2 = invert, 3 = darken, 4 = red) and how strongly (0..100).
 inline std::atomic_int gMode{0};
 inline std::atomic_int gAmount{0};
+inline std::atomic_int gFeedback{0};  // 0..100: how much of the previous frame is blended in (blur effect only)
 inline std::atomic_bool gBroken{false};
 inline std::atomic<long long> gSeenMs{0};  // last time the render thread went through our hook
 
@@ -895,8 +899,10 @@ void main() {
 constexpr const char *kFragment = R"(#version 300 es
 precision mediump float;
 uniform sampler2D uTex;
+uniform sampler2D uHist;
 uniform int uMode;
 uniform float uAmount;
+uniform float uFeed;
 in vec2 vUv;
 out vec4 oColor;
 void main() {
@@ -919,23 +925,28 @@ void main() {
   }
   else if (uMode == 4) r = vec3(0.30 + 0.70 * l, 0.12 * l, 0.08 * l);
   float k = (uMode == 3) ? min(1.0, uAmount * 1.4) : uAmount;
-  oColor = vec4(mix(c, clamp(r, 0.0, 1.0), k), 1.0);
+  vec3 shown = mix(c, clamp(r, 0.0, 1.0), k);
+  shown = mix(shown, texture(uHist, vUv).rgb, uFeed);  // keep part of the last frame: a trail while the picture moves
+  oColor = vec4(shown, 1.0);
 })";
 
 // Draws the effect over the current default framebuffer. All GL state it touches is put back afterwards.
 class Renderer {
 public:
   // Returns false if something went wrong (the caller then switches the effect off for good).
-  bool draw(const Gl &g, const void *context, int w, int h, int mode, float amount) {
+  // feedback (0..1) = how much of the previous output frame is kept: that is what smears things while the
+  // camera turns (frame blending, like a camera shutter staying open).
+  bool draw(const Gl &g, const void *context, int w, int h, int mode, float amount, float feedback) {
     if (context != mContext) {  // new GL context (e.g. after the app was in the background): start fresh
       mContext = context;
-      mProgram = mTexture = mVao = 0;
+      mProgram = mTexture = mHistory = mVao = 0;
       mW = mH = 0;
+      mHistoryValid = false;
     }
     if (!mProgram && !build(g)) return false;
     g.GetError();  // clear errors the game left behind, so we only see our own
 
-    GLint prog = 0, vao = 0, activeTex = 0, tex0 = 0, sampler0 = 0, drawFb = 0, readFb = 0, vp[4] = {0, 0, 0, 0};
+    GLint prog = 0, vao = 0, activeTex = 0, tex0 = 0, sampler0 = 0, tex1 = 0, sampler1 = 0, drawFb = 0, readFb = 0, vp[4] = {0, 0, 0, 0};
     GLboolean cm[4] = {1, 1, 1, 1};
     g.GetIntegerv(CURRENT_PROGRAM, &prog);
     g.GetIntegerv(VERTEX_ARRAY_BINDING, &vao);
@@ -947,6 +958,9 @@ public:
     g.ActiveTexture(TEXTURE0);
     g.GetIntegerv(TEXTURE_BINDING_2D, &tex0);
     g.GetIntegerv(SAMPLER_BINDING, &sampler0);
+    g.ActiveTexture(TEXTURE1);
+    g.GetIntegerv(TEXTURE_BINDING_2D, &tex1);
+    g.GetIntegerv(SAMPLER_BINDING, &sampler1);
     const GLboolean blend = g.IsEnabled(BLEND), depth = g.IsEnabled(DEPTH_TEST), scissor = g.IsEnabled(SCISSOR_TEST),
                     cull = g.IsEnabled(CULL_FACE), stencil = g.IsEnabled(STENCIL_TEST), a2c = g.IsEnabled(SAMPLE_ALPHA_TO_COVERAGE);
 
@@ -955,29 +969,47 @@ public:
     g.ColorMask(1, 1, 1, 1);
     g.BindFramebuffer(FRAMEBUFFER, 0);  // the picture that is about to be shown
     g.Viewport(0, 0, w, h);
+    g.ActiveTexture(TEXTURE1);          // unit 1 = the previous output frame
+    g.BindTexture(TEXTURE_2D, mHistory);
+    g.BindSampler(1, 0);
+    g.ActiveTexture(TEXTURE0);          // unit 0 = the frame the game just drew
     g.BindTexture(TEXTURE_2D, mTexture);
     g.BindSampler(0, 0);
     if (w != mW || h != mH) {
-      g.TexImage2D(TEXTURE_2D, 0, static_cast<GLint>(RGBA), w, h, 0, RGBA, UNSIGNED_BYTE, nullptr);
-      g.TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(LINEAR));
-      g.TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(LINEAR));
-      g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, static_cast<GLint>(CLAMP_TO_EDGE));
-      g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, static_cast<GLint>(CLAMP_TO_EDGE));
+      allocate(g, TEXTURE0, mTexture, w, h);
+      allocate(g, TEXTURE1, mHistory, w, h);
+      g.ActiveTexture(TEXTURE0);
       mW = w;
       mH = h;
+      mHistoryValid = false;
     }
     g.CopyTexSubImage2D(TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+    const bool wantHistory = mode == 3;                      // only the blur effect needs the trail
+    const float feed = (wantHistory && mHistoryValid) ? feedback : 0.f;
     g.UseProgram(mProgram);
     g.Uniform1i(mUTex, 0);
+    g.Uniform1i(mUHist, 1);
     g.Uniform1i(mUMode, mode);
     g.Uniform1f(mUAmount, amount);
+    g.Uniform1f(mUFeed, feed);
     g.BindVertexArray(mVao);
     g.DrawArrays(TRIANGLES, 0, 3);
+    if (wantHistory) {  // keep what we just showed, for the next frame to blend with
+      g.ActiveTexture(TEXTURE1);
+      g.CopyTexSubImage2D(TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+      mHistoryValid = true;
+    } else {
+      mHistoryValid = false;
+    }
     const GLenum err = g.GetError();
 
     // put everything back exactly as the game had it
     g.BindVertexArray(static_cast<GLuint>(vao));
     g.UseProgram(static_cast<GLuint>(prog));
+    g.ActiveTexture(TEXTURE1);
+    g.BindTexture(TEXTURE_2D, static_cast<GLuint>(tex1));
+    g.BindSampler(1, static_cast<GLuint>(sampler1));
+    g.ActiveTexture(TEXTURE0);
     g.BindTexture(TEXTURE_2D, static_cast<GLuint>(tex0));
     g.BindSampler(0, static_cast<GLuint>(sampler0));
     g.ActiveTexture(static_cast<GLenum>(activeTex));
@@ -999,9 +1031,20 @@ public:
 
 private:
   const void *mContext = nullptr;
-  GLuint mProgram = 0, mTexture = 0, mVao = 0;
-  GLint mUTex = -1, mUMode = -1, mUAmount = -1;
+  GLuint mProgram = 0, mTexture = 0, mHistory = 0, mVao = 0;
+  GLint mUTex = -1, mUHist = -1, mUMode = -1, mUAmount = -1, mUFeed = -1;
   int mW = 0, mH = 0, mErrors = 0;
+  bool mHistoryValid = false;
+
+  static void allocate(const Gl &g, GLenum unit, GLuint tex, int w, int h) {
+    g.ActiveTexture(unit);
+    g.BindTexture(TEXTURE_2D, tex);
+    g.TexImage2D(TEXTURE_2D, 0, static_cast<GLint>(RGBA), w, h, 0, RGBA, UNSIGNED_BYTE, nullptr);
+    g.TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(LINEAR));
+    g.TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(LINEAR));
+    g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, static_cast<GLint>(CLAMP_TO_EDGE));
+    g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, static_cast<GLint>(CLAMP_TO_EDGE));
+  }
 
   static GLuint compile(const Gl &g, GLenum type, const char *src) {
     const GLuint s = g.CreateShader(type);
@@ -1029,13 +1072,17 @@ private:
     g.GetProgramiv(p, LINK_STATUS, &ok);
     if (!ok) return false;
     mUTex = g.GetUniformLocation(p, "uTex");
+    mUHist = g.GetUniformLocation(p, "uHist");
     mUMode = g.GetUniformLocation(p, "uMode");
     mUAmount = g.GetUniformLocation(p, "uAmount");
+    mUFeed = g.GetUniformLocation(p, "uFeed");
     g.GenTextures(1, &mTexture);
+    g.GenTextures(1, &mHistory);
     g.GenVertexArrays(1, &mVao);
-    if (!mTexture || !mVao) return false;
+    if (!mTexture || !mHistory || !mVao) return false;
     mProgram = p;
     mW = mH = 0;
+    mHistoryValid = false;
     return true;
   }
 };
@@ -1098,7 +1145,8 @@ inline unsigned int swapDetour(void *dpy, void *surface) {
       const void *ctx = gGetContext();
       const bool sized = ctx && gQuerySurface(dpy, surface, 0x3057, &w) && gQuerySurface(dpy, surface, 0x3056, &h);  // EGL_WIDTH / EGL_HEIGHT
       if (sized && w >= 16 && h >= 16) {
-        if (!gRenderer.draw(gGl, ctx, w, h, mode, static_cast<float>(gAmount.load()) / 100.f)) gBroken = true;
+        if (!gRenderer.draw(gGl, ctx, w, h, mode, static_cast<float>(gAmount.load()) / 100.f,
+                           static_cast<float>(gFeedback.load()) / 100.f)) gBroken = true;
       }
     }
   }
@@ -1231,7 +1279,7 @@ public:
       });
       pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
         instance().logInput("MOUSE button=" + std::to_string(e.button) + (e.isDown ? " down" : " up"));
-        return instance().mScramble.load();  // mouse clicks cannot be swapped, so they are blocked
+        return instance().mScramble.load() && instance().mMouseBlock.load();  // clicks are blocked when "Attack" was picked
       });
     }
     startWorker();
@@ -1260,6 +1308,10 @@ private:
 public:
   std::atomic_bool mScramble{false};      // DarkmanMint effect is running: keys, clicks and buttons blocked
   KeyFilter mKeys;
+  std::atomic_bool mZoneOn[kZoneCount] = {};   // which on-screen zones are blocked this round
+  std::atomic_bool mMouseBlock{false};         // mouse clicks blocked this round
+  std::mutex mBlockMutex;
+  std::string mBlockedText;                    // e.g. "Keys: W, Ctrl | Buttons: Jump, Hotbar 2/5/8"
 private:
   std::atomic_bool mRunning{false};
   std::atomic_bool mReset{false};
@@ -1434,7 +1486,9 @@ public:
     if (down) {
       const auto size = pl::modmenu::getHudSurfaceSize();
       const float w = size.width > 0 ? size.width : 1600.f, h = size.height > 0 ? size.height : 720.f;
-      for (const auto &z : kZones) {
+      for (int zi = 0; zi < kZoneCount; ++zi) {
+        if (!mZoneOn[zi]) continue;
+        const Zone &z = kZones[zi];
         const float dx = e.x - z.cx * w, dy = e.y - z.cy * h, r = z.r * h;
         if (std::fabs(dx) <= r && std::fabs(dy) <= r) {
           mBlocked[id] = true;
@@ -1461,6 +1515,52 @@ public:
   }
 
 private:
+  // DarkmanMint: pick what is blocked this round. 1-2 keyboard keys, 1-2 on-screen things (attack, jump,
+  // sneak, or three random hotbar slots); mouse clicks are blocked when Attack was picked.
+  void chooseBlockedControls(std::mt19937 &rng) {
+    mKeys.clearBlocked();
+    for (auto &z : mZoneOn) z = false;
+    std::string keys, buttons;
+
+    std::vector<int> order(std::size(kKeyGroups));
+    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
+    std::shuffle(order.begin(), order.end(), rng);
+    const int keyCount = 1 + static_cast<int>(rng() % 2);
+    for (int i = 0; i < keyCount; ++i) {
+      const KeyGroup &k = kKeyGroups[order[static_cast<size_t>(i)]];
+      mKeys.setBlocked(k.a);
+      if (k.b) mKeys.setBlocked(k.b);
+      keys += (keys.empty() ? "" : ", ") + std::string(k.name);
+    }
+
+    std::vector<int> cats = {0, 1, 2, 3};  // attack, jump, sneak, hotbar
+    std::shuffle(cats.begin(), cats.end(), rng);
+    const int catCount = 1 + static_cast<int>(rng() % 2);
+    bool attack = false;
+    for (int i = 0; i < catCount; ++i) {
+      const int c = cats[static_cast<size_t>(i)];
+      if (c < 3) {
+        mZoneOn[c] = true;
+        attack = attack || c == 0;
+        buttons += (buttons.empty() ? "" : ", ") + std::string(kZones[c].name);
+      } else {
+        std::vector<int> slots = {3, 4, 5, 6, 7, 8, 9, 10, 11};
+        std::shuffle(slots.begin(), slots.end(), rng);
+        slots.resize(3);
+        std::sort(slots.begin(), slots.end());
+        std::string list;
+        for (int sidx : slots) {
+          mZoneOn[sidx] = true;
+          list += (list.empty() ? "" : "/") + std::string(kZones[sidx].name);
+        }
+        buttons += (buttons.empty() ? "" : ", ") + std::string("Hotbar ") + list;
+      }
+    }
+    mMouseBlock = attack;
+    std::lock_guard<std::mutex> lock(mBlockMutex);
+    mBlockedText = "Blocked - keys: " + keys + " | buttons: " + buttons;
+  }
+
   void installSwapHook() {
     if (mGlTried.exchange(true)) return;
     void *target = glfx::findSymbol("eglSwapBuffers");
@@ -1554,7 +1654,7 @@ private:
         mAudio.stop();
       }
       std::vector<pl::modmenu::DrawCommand> cmds;
-      int glMode = 0, glAmt = 0;  // screen effect asked of the GL hook this round (0 = none)
+      int glMode = 0, glAmt = 0, glFeed = 0;  // screen effect asked of the GL hook this round (0 = none)
       if (mActive && mGl && !mGlTried) installSwapHook();
       if (mActive) {
         const auto now = clock::now();
@@ -1609,6 +1709,7 @@ private:
               cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 255, 255, 0, 255)));
             }
             if (scareSince >= scareMs) {
+              if (chara == kDarkman) chooseBlockedControls(rng);
               phase = Phase::Effect;
               phaseStart = clock::now();
             }
@@ -1621,98 +1722,4 @@ private:
               // Effect over: back to normal, and the chance count restarts from zero.
               phase = Phase::Idle;
               phaseStart = now;
-              break;
-            }
-            const double leftMs = totalMs - sinceMs;
-            const bool useGl = mGl.load() && glfx::alive();  // the real thing, if the hook is really running
-            if (chara == kSpringtrap) {
-              // Springtrap: blinding motion blur at full strength, easing off over the last 1.5 seconds.
-              const double ease = leftMs >= 1.5 * kFadeMs ? 1.0 : leftMs / (1.5 * kFadeMs);
-              const int pct = static_cast<int>(mDark.load() * ease);
-              if (useGl) { glMode = 3; glAmt = pct; }
-              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, pct * 200 / 100, 255, 255, 255)));  // white glare only
-            } else if (chara == kPuppet) {
-              // The Puppet: washed-out grey veil for now (a true black-and-white screen needs the GL step).
-              if (useGl) { glMode = 1; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
-              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 150, 128, 128, 128)));
-            } else if (chara == kJudy) {
-              // Judy: all colours inverted (needs the GL effects switch; without it only the timer shows).
-              if (useGl) { glMode = 2; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
-            } else if (chara == kDarkman) {
-              // DarkmanMint: no colour change; the blocked on-screen buttons are shaded so the player can see them.
-              const float w = pl::modmenu::getHudSurfaceSize().width > 0 ? pl::modmenu::getHudSurfaceSize().width : 1600.f;
-              const float h = pl::modmenu::getHudSurfaceSize().height > 0 ? pl::modmenu::getHudSurfaceSize().height : 720.f;
-              for (const auto &z : kZones) {
-                const float r = z.r * h;
-                cmds.push_back(rect(z.cx * w - r, z.cy * h - r, 2.f * r, 2.f * r, argb(swap, 110, 0, 0, 0)));
-              }
-            } else {
-              // Foxy: red light pulsing 1.5 times per second, fading out in the last second.
-              const double pulse = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979 * 1.5 * sinceMs / 1000.0));
-              double strength = (255.0 * mRed.load() / 100.0) * (0.6 + 0.4 * pulse);
-              if (leftMs < kFadeMs) strength *= leftMs / kFadeMs;
-              if (useGl) { glMode = 4; glAmt = static_cast<int>(strength * 100.0 / 255.0); }
-              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, static_cast<int>(strength), 255, 0, 0)));
-            }
-            // Time-left bar (text countdown comes in a later step).
-            const float frac = static_cast<float>(leftMs / totalMs);
-            cmds.push_back(rect(20.f, 20.f, 600.f, 14.f, argb(swap, 120, 0, 0, 0)));
-            cmds.push_back(rect(20.f, 20.f, 600.f * frac, 14.f, argb(swap, 255, 255, 255, 255)));
-            cmds.push_back(label(20.f, 42.f, 30.f, argb(swap, 255, 255, 255, 255),
-                                 std::string(displayName(chara)) + mmss(leftMs)));
-            break;
-          }
-        }
-
-      }
-
-      glfx::gAmount = std::clamp(glAmt, 0, 100);
-      glfx::gMode = (mActive && phase == Phase::Effect) ? glMode : 0;
-
-      {
-        const bool scramble = mActive && phase == Phase::Effect && chara == kDarkman;
-        mScramble = scramble;
-        if (scramble && mKeyHook && !mKeyHookTried) installKeyHook();
-      }
-
-      if (nowMs() < mSurveyMsgUntil.load()) {
-        std::string msg, where;
-        {
-          std::lock_guard<std::mutex> lock(mSurveyMutex);
-          msg = mSurveyMsg;
-          where = mSurveyPathsMsg;
-        }
-        cmds.push_back(rect(20.f, 80.f, 1500.f, 100.f, argb(false, 200, 0, 0, 0)));
-        cmds.push_back(label(30.f, 88.f, 26.f, argb(false, 255, 255, 255, 255), msg));
-        // The path can be long, so it is split over two lines.
-        const size_t cut = std::min<size_t>(where.size(), 95);
-        cmds.push_back(label(30.f, 120.f, 18.f, argb(false, 255, 200, 255, 200), where.substr(0, cut)));
-        if (where.size() > cut) cmds.push_back(label(30.f, 145.f, 18.f, argb(false, 255, 200, 255, 200), where.substr(cut)));
-      }
-
-      if (!cmds.empty()) {
-        pl::modmenu::submitDrawCommands(kModuleId, cmds);
-        drawing = true;
-      } else if (drawing) {
-        clearOverlay();
-        drawing = false;
-      }
-      saveIfIdle();
-      std::this_thread::sleep_for(std::chrono::milliseconds(phase == Phase::Scare ? 12 : 33));
-    }
-  }
-};
-
-std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d) {
-  if (JumpscareMod::instance().filterKey(a, b, c)) return 0;  // blocked key: the game is not told
-  return gKeyOrig ? gKeyOrig(env, thiz, a, b, c, d) : 0;
-}
-
-} // namespace
-
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
-  gVm = vm;
-  return JNI_VERSION_1_6;
-}
-
-PL_REGISTER_MOD(JumpscareMod, JumpscareMod::instance())
+             

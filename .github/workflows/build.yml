@@ -32,6 +32,22 @@ jobs:
           fi
           find headers_out -type f | head -80
           cd headers_out && zip -r ../levi-headers.zip . || true
+      - name: Convert clips (remove green/blue screen, make frames and sound)
+        run: |
+          sudo apt-get update -y > /dev/null
+          sudo apt-get install -y ffmpeg python3-numpy > /dev/null
+          mkdir -p build_resources clips_in
+          # Clips can be loose files in videos/ or inside a .zip (in the repo root or in videos/).
+          for z in *.zip videos/*.zip; do
+            if [ -f "$z" ]; then unzip -o -j -q "$z" -d clips_in || true; fi
+          done
+          cp -f videos/* clips_in/ 2>/dev/null || true
+          shopt -s nullglob nocaseglob
+          for f in clips_in/*.mp4 clips_in/*.mov clips_in/*.m4v clips_in/*.mkv clips_in/*.webm clips_in/*.avi; do
+            name=$(basename "${f%.*}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_')
+            python3 tools/make_jsc.py "$f" "build_resources/$name.jsc" 360 24 --mp3 "build_resources/$name.mp3"
+          done
+          ls -la build_resources
       - name: Package .levipack
         run: |
           mkdir -p dist/RandomJumpscare/config dist/RandomJumpscare/resources
@@ -53,6 +69,7 @@ jobs:
           fi
           cp config/config.json config/config.schema.json dist/RandomJumpscare/config/
           cp build/librandom_jumpscare.so dist/RandomJumpscare/
+          cp build_resources/* dist/RandomJumpscare/resources/ 2>/dev/null || true
           cd dist
           zip -r RandomJumpscare.levipack RandomJumpscare
       - uses: actions/upload-artifact@v4

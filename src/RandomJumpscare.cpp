@@ -11,6 +11,7 @@
 // Step 2 will replace the placeholder with the real video clips + sound.
 #include <pl/Mod.hpp>
 #include <dlfcn.h>
+#include <jni.h>
 
 #include <pl/Input.hpp>
 #include <pl/memory/Hook.hpp>
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -471,7 +473,9 @@ namespace fs = std::filesystem;
 constexpr const char *kModuleId = "random_jumpscare.module";
 constexpr const char *kFontId = "rj_font";
 constexpr const char *kSurveyKey = "survey";        // debug switch, never saved
+constexpr const char *kGlKey = "glfx";              // GL screen effects (experimental)
 constexpr const char *kKeyHookKey = "keyHook";      // allow the keyboard-swap hook (test it first)
+constexpr const char *kTestKey = "testNow";         // play a jumpscare right now (never saved)
 constexpr const char *kCharKey = "character";      // 0 = Random, 1 = Foxy, 2 = Springtrap
 constexpr const char *kIntervalKey = "interval";    // seconds between chance rolls
 constexpr const char *kChanceKey = "chance";        // percent per roll
@@ -484,6 +488,8 @@ constexpr int kRandom = 0;
 constexpr int kFoxy = 1;
 constexpr int kSpringtrap = 2;
 constexpr int kDarkman = 3;
+constexpr int kPuppet = 4;
+constexpr int kJudy = 5;
 
 constexpr double kScareMs = 1500.0;  // placeholder jumpscare length (step 2: the real clip)
 constexpr double kFadeMs = 1000.0;   // Springtrap fade-back-in
@@ -509,12 +515,14 @@ int parseCharacter(std::string_view v, int fallback) {
   if (t.find("Foxy") != std::string::npos) return kFoxy;
   if (t.find("Springtrap") != std::string::npos) return kSpringtrap;
   if (t.find("Darkman") != std::string::npos) return kDarkman;
+  if (t.find("Puppet") != std::string::npos) return kPuppet;
+  if (t.find("Judy") != std::string::npos) return kJudy;
   if (t.find("Random") != std::string::npos) return kRandom;
   const char *p = t.c_str();
   char *end = nullptr;
   const long n = std::strtol(p, &end, 10);
   if (end == p || *end != '\0') return fallback;
-  return static_cast<int>(std::clamp<long>(n, 0, 3));
+  return static_cast<int>(std::clamp<long>(n, 0, 5));
 }
 
 // ARGB colour. If red looks blue in game, turn on "Swap red/blue" in the menu.
@@ -565,11 +573,512 @@ constexpr Zone kZones[] = {{0.720f, 0.669f, 0.158f}, {0.913f, 0.642f, 0.158f}, {
 std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d);
 std::uint64_t (*gKeyOrig)(void *, void *, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t) = nullptr;
 
+// ------------------------------------------------------------ clips (video frames + sound)
+const char *clipName(int chara) {
+  switch (chara) {
+    case kFoxy: return "foxy";
+    case kSpringtrap: return "springtrap";
+    case kDarkman: return "darkmanmint";
+    case kPuppet: return "puppet";
+    case kJudy: return "judy";
+    default: return "";
+  }
+}
+
+const char *displayName(int chara) {
+  switch (chara) {
+    case kFoxy: return "Foxy ";
+    case kSpringtrap: return "Springtrap ";
+    case kDarkman: return "DarkmanMint ";
+    case kPuppet: return "The Puppet ";
+    case kJudy: return "Judy ";
+    default: return "";
+  }
+}
+
+std::string moduleDir() {
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void *>(&moduleDir), &info) && info.dli_fname) {
+    std::string p(info.dli_fname);
+    const auto pos = p.find_last_of('/');
+    if (pos != std::string::npos) return p.substr(0, pos);
+  }
+  return {};
+}
+
+bool fileExists(const std::string &p) {
+  if (FILE *f = std::fopen(p.c_str(), "rb")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+struct Clip {
+  int w = 0, h = 0, frames = 0, fps = 24;
+  std::string audioPath;
+  std::vector<std::string> ids;  // one registered image per frame
+};
+
+// ---- sound through android.media.MediaPlayer (same approach as the Bad Apple mod)
+JavaVM *gVm = nullptr;
+
+JavaVM *findVm() {
+  if (gVm) return gVm;
+  using GetVmsFn = jint (*)(JavaVM **, jsize, jsize *);
+  void *sym = dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs");
+  if (!sym) {
+    if (void *h = dlopen("libnativehelper.so", RTLD_NOW)) sym = dlsym(h, "JNI_GetCreatedJavaVMs");
+  }
+  if (!sym) {
+    if (void *h = dlopen("libart.so", RTLD_NOW)) sym = dlsym(h, "JNI_GetCreatedJavaVMs");
+  }
+  if (!sym) return nullptr;
+  JavaVM *vms[1] = {nullptr};
+  jsize n = 0;
+  if (reinterpret_cast<GetVmsFn>(sym)(vms, 1, &n) == JNI_OK && n > 0) gVm = vms[0];
+  return gVm;
+}
+
+struct JniScope {
+  JavaVM *vm = nullptr;
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  JniScope() {
+    vm = findVm();
+    if (!vm) return;
+    const jint rc = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (rc == JNI_EDETACHED) {
+      if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) attached = true;
+      else env = nullptr;
+    } else if (rc != JNI_OK) {
+      env = nullptr;
+    }
+  }
+  ~JniScope() {
+    if (attached && vm) vm->DetachCurrentThread();
+  }
+  JniScope(const JniScope &) = delete;
+  JniScope &operator=(const JniScope &) = delete;
+  explicit operator bool() const { return env != nullptr; }
+};
+
+bool clearException(JNIEnv *env) {
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return true;
+  }
+  return false;
+}
+
+jmethodID findMethod(JNIEnv *env, jclass cls, const char *name, const char *sig) {
+  jmethodID m = env->GetMethodID(cls, name, sig);
+  if (clearException(env)) return nullptr;
+  return m;
+}
+
+class Audio {
+public:
+  bool start(const std::string &path) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    releaseLocked();
+    JniScope jni;
+    if (!jni) return false;
+    JNIEnv *env = jni.env;
+    jclass cls = env->FindClass("android/media/MediaPlayer");
+    if (!cls || clearException(env)) return false;
+    jmethodID ctor = findMethod(env, cls, "<init>", "()V");
+    jobject local = ctor ? env->NewObject(cls, ctor) : nullptr;
+    if (!local || clearException(env)) {
+      env->DeleteLocalRef(cls);
+      return false;
+    }
+    jobject player = env->NewGlobalRef(local);
+    env->DeleteLocalRef(local);
+    bool ok = false;
+    jmethodID setSource = findMethod(env, cls, "setDataSource", "(Ljava/lang/String;)V");
+    jmethodID prepare = findMethod(env, cls, "prepare", "()V");
+    jmethodID startM = findMethod(env, cls, "start", "()V");
+    if (setSource && prepare && startM) {
+      jstring js = env->NewStringUTF(path.c_str());
+      env->CallVoidMethod(player, setSource, js);
+      env->DeleteLocalRef(js);
+      if (!clearException(env)) {
+        env->CallVoidMethod(player, prepare);
+        if (!clearException(env)) {
+          env->CallVoidMethod(player, startM);
+          ok = !clearException(env);
+        }
+      }
+    }
+    env->DeleteLocalRef(cls);
+    if (!ok) {
+      destroyPlayer(env, player);
+      return false;
+    }
+    mPlayer = player;
+    return true;
+  }
+
+  void stop() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    releaseLocked();
+  }
+
+private:
+  std::mutex mMutex;
+  jobject mPlayer = nullptr;
+
+  void releaseLocked() {
+    if (!mPlayer) return;
+    JniScope jni;
+    if (jni) destroyPlayer(jni.env, mPlayer);
+    mPlayer = nullptr;
+  }
+
+  static void destroyPlayer(JNIEnv *env, jobject player) {
+    jclass cls = env->GetObjectClass(player);
+    if (jmethodID stopM = findMethod(env, cls, "stop", "()V")) {
+      env->CallVoidMethod(player, stopM);
+      clearException(env);
+    }
+    if (jmethodID releaseM = findMethod(env, cls, "release", "()V")) {
+      env->CallVoidMethod(player, releaseM);
+      clearException(env);
+    }
+    env->DeleteLocalRef(cls);
+    env->DeleteGlobalRef(player);
+  }
+};
+
+// Reads resources/<name>.jsc ("JSC1", width, height, frames, fps, then RGBA frames) and registers every
+// frame as an overlay image. Returns false if the file is missing or broken.
+bool loadClipFile(const std::string &name, Clip &out) {
+  const std::string dir = moduleDir();
+  std::string path;
+  for (const char *rel : {"/resources/", "/"}) {
+    const std::string p = dir + rel + name + ".jsc";
+    if (fileExists(p)) { path = p; break; }
+  }
+  if (path.empty()) return false;
+  std::ifstream in(path, std::ios::binary);
+  char magic[4];
+  std::uint32_t head[4] = {};
+  in.read(magic, 4);
+  in.read(reinterpret_cast<char *>(head), sizeof head);
+  if (!in || std::memcmp(magic, "JSC1", 4) != 0) return false;
+  const int w = static_cast<int>(head[0]), h = static_cast<int>(head[1]);
+  const int frames = static_cast<int>(head[2]), fps = static_cast<int>(head[3]);
+  if (w <= 0 || h <= 0 || w > 2048 || h > 2048 || frames <= 0 || frames > 600 || fps <= 0 || fps > 120) return false;
+  Clip clip;
+  clip.w = w; clip.h = h; clip.fps = fps;
+  std::vector<unsigned char> pixels(static_cast<size_t>(w) * h * 4);
+  for (int i = 0; i < frames; ++i) {
+    in.read(reinterpret_cast<char *>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+    if (!in) break;  // file cut short: play what we have
+    const std::string id = "rj_" + name + "_" + std::to_string(i);
+    if (!pl::modmenu::registerImage(id, std::span<const unsigned char>(pixels), w, h)) break;
+    clip.ids.push_back(id);
+  }
+  clip.frames = static_cast<int>(clip.ids.size());
+  if (clip.frames == 0) return false;
+  for (const char *rel : {"/resources/", "/"}) {
+    const std::string p = dir + rel + name + ".mp3";
+    if (fileExists(p)) { clip.audioPath = p; break; }
+  }
+  out = std::move(clip);
+  return true;
+}
+
+// BEGIN glfx
+// ------------------------------------------------------------ GL screen effects
+// After the game has drawn a frame (we hook eglSwapBuffers), the finished picture is copied into a
+// texture and drawn back over the whole screen through a tiny shader (grayscale / invert / darken / red).
+// Everything is loaded with dlsym, so no GL headers or extra libraries are needed. If anything fails
+// the effect switches itself off (gBroken) and the plain rectangle overlays are used instead.
+namespace glfx {
+
+using GLuint = unsigned int;
+using GLint = int;
+using GLenum = unsigned int;
+using GLsizei = int;
+using GLboolean = unsigned char;
+using GLchar = char;
+
+constexpr GLenum TEXTURE_2D = 0x0DE1, RGBA = 0x1908, UNSIGNED_BYTE = 0x1401, TEXTURE_MIN_FILTER = 0x2801,
+                 TEXTURE_MAG_FILTER = 0x2800, NEAREST = 0x2600, TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803,
+                 CLAMP_TO_EDGE = 0x812F, FRAMEBUFFER = 0x8D40, READ_FRAMEBUFFER = 0x8CA8, DRAW_FRAMEBUFFER = 0x8CA9,
+                 DRAW_FRAMEBUFFER_BINDING = 0x8CA6, READ_FRAMEBUFFER_BINDING = 0x8CAA, VERTEX_SHADER = 0x8B31,
+                 FRAGMENT_SHADER = 0x8B30, COMPILE_STATUS = 0x8B81, LINK_STATUS = 0x8B82, CURRENT_PROGRAM = 0x8B8D,
+                 ACTIVE_TEXTURE = 0x84E0, TEXTURE0 = 0x84C0, TEXTURE_BINDING_2D = 0x8069, SAMPLER_BINDING = 0x8919,
+                 VERTEX_ARRAY_BINDING = 0x85B5, VIEWPORT = 0x0BA2, COLOR_WRITEMASK = 0x0C23, TRIANGLES = 0x0004,
+                 BLEND = 0x0BE2, DEPTH_TEST = 0x0B71, SCISSOR_TEST = 0x0C11, CULL_FACE = 0x0B44,
+                 STENCIL_TEST = 0x0B90, SAMPLE_ALPHA_TO_COVERAGE = 0x809E;
+
+struct Gl {
+  void (*GetIntegerv)(GLenum, GLint *) = nullptr;
+  void (*GetBooleanv)(GLenum, GLboolean *) = nullptr;
+  GLboolean (*IsEnabled)(GLenum) = nullptr;
+  void (*Enable)(GLenum) = nullptr;
+  void (*Disable)(GLenum) = nullptr;
+  void (*GenTextures)(GLsizei, GLuint *) = nullptr;
+  void (*BindTexture)(GLenum, GLuint) = nullptr;
+  void (*TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *) = nullptr;
+  void (*TexParameteri)(GLenum, GLenum, GLint) = nullptr;
+  void (*CopyTexSubImage2D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei) = nullptr;
+  void (*ActiveTexture)(GLenum) = nullptr;
+  GLuint (*CreateShader)(GLenum) = nullptr;
+  void (*ShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *) = nullptr;
+  void (*CompileShader)(GLuint) = nullptr;
+  void (*GetShaderiv)(GLuint, GLenum, GLint *) = nullptr;
+  GLuint (*CreateProgram)() = nullptr;
+  void (*AttachShader)(GLuint, GLuint) = nullptr;
+  void (*LinkProgram)(GLuint) = nullptr;
+  void (*GetProgramiv)(GLuint, GLenum, GLint *) = nullptr;
+  void (*UseProgram)(GLuint) = nullptr;
+  GLint (*GetUniformLocation)(GLuint, const GLchar *) = nullptr;
+  void (*Uniform1i)(GLint, GLint) = nullptr;
+  void (*Uniform1f)(GLint, float) = nullptr;
+  void (*DeleteShader)(GLuint) = nullptr;
+  void (*GenVertexArrays)(GLsizei, GLuint *) = nullptr;
+  void (*BindVertexArray)(GLuint) = nullptr;
+  void (*DrawArrays)(GLenum, GLint, GLsizei) = nullptr;
+  void (*Viewport)(GLint, GLint, GLsizei, GLsizei) = nullptr;
+  void (*BindFramebuffer)(GLenum, GLuint) = nullptr;
+  void (*ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean) = nullptr;
+  GLenum (*GetError)() = nullptr;
+  void (*BindSampler)(GLuint, GLuint) = nullptr;
+};
+
+// What the worker thread asks for (0 = off, 1 = grayscale, 2 = invert, 3 = darken, 4 = red) and how strongly (0..100).
+inline std::atomic_int gMode{0};
+inline std::atomic_int gAmount{0};
+inline std::atomic_bool gBroken{false};
+inline std::atomic<long long> gSeenMs{0};  // last time the render thread went through our hook
+
+inline long long steadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + 1;
+}
+// True while the hook is really being called by the game's render thread.
+inline bool alive() { return !gBroken && steadyMs() - gSeenMs.load() < 800; }
+
+constexpr const char *kVertex = R"(#version 300 es
+out vec2 vUv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  vUv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+})";
+
+constexpr const char *kFragment = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uTex;
+uniform int uMode;
+uniform float uAmount;
+in vec2 vUv;
+out vec4 oColor;
+void main() {
+  vec3 c = texture(uTex, vUv).rgb;
+  float l = dot(c, vec3(0.299, 0.587, 0.114));
+  vec3 r = c;
+  if (uMode == 1) r = vec3(l);
+  else if (uMode == 2) r = vec3(1.0) - c;
+  else if (uMode == 3) r = vec3(0.0);
+  else if (uMode == 4) r = vec3(0.30 + 0.70 * l, 0.12 * l, 0.08 * l);
+  oColor = vec4(mix(c, r, uAmount), 1.0);
+})";
+
+// Draws the effect over the current default framebuffer. All GL state it touches is put back afterwards.
+class Renderer {
+public:
+  // Returns false if something went wrong (the caller then switches the effect off for good).
+  bool draw(const Gl &g, const void *context, int w, int h, int mode, float amount) {
+    if (context != mContext) {  // new GL context (e.g. after the app was in the background): start fresh
+      mContext = context;
+      mProgram = mTexture = mVao = 0;
+      mW = mH = 0;
+    }
+    if (!mProgram && !build(g)) return false;
+    g.GetError();  // clear errors the game left behind, so we only see our own
+
+    GLint prog = 0, vao = 0, activeTex = 0, tex0 = 0, sampler0 = 0, drawFb = 0, readFb = 0, vp[4] = {0, 0, 0, 0};
+    GLboolean cm[4] = {1, 1, 1, 1};
+    g.GetIntegerv(CURRENT_PROGRAM, &prog);
+    g.GetIntegerv(VERTEX_ARRAY_BINDING, &vao);
+    g.GetIntegerv(ACTIVE_TEXTURE, &activeTex);
+    g.GetIntegerv(DRAW_FRAMEBUFFER_BINDING, &drawFb);
+    g.GetIntegerv(READ_FRAMEBUFFER_BINDING, &readFb);
+    g.GetIntegerv(VIEWPORT, vp);
+    g.GetBooleanv(COLOR_WRITEMASK, cm);
+    g.ActiveTexture(TEXTURE0);
+    g.GetIntegerv(TEXTURE_BINDING_2D, &tex0);
+    g.GetIntegerv(SAMPLER_BINDING, &sampler0);
+    const GLboolean blend = g.IsEnabled(BLEND), depth = g.IsEnabled(DEPTH_TEST), scissor = g.IsEnabled(SCISSOR_TEST),
+                    cull = g.IsEnabled(CULL_FACE), stencil = g.IsEnabled(STENCIL_TEST), a2c = g.IsEnabled(SAMPLE_ALPHA_TO_COVERAGE);
+
+    g.Disable(BLEND); g.Disable(DEPTH_TEST); g.Disable(SCISSOR_TEST);
+    g.Disable(CULL_FACE); g.Disable(STENCIL_TEST); g.Disable(SAMPLE_ALPHA_TO_COVERAGE);
+    g.ColorMask(1, 1, 1, 1);
+    g.BindFramebuffer(FRAMEBUFFER, 0);  // the picture that is about to be shown
+    g.Viewport(0, 0, w, h);
+    g.BindTexture(TEXTURE_2D, mTexture);
+    g.BindSampler(0, 0);
+    if (w != mW || h != mH) {
+      g.TexImage2D(TEXTURE_2D, 0, static_cast<GLint>(RGBA), w, h, 0, RGBA, UNSIGNED_BYTE, nullptr);
+      g.TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(NEAREST));
+      g.TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(NEAREST));
+      g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, static_cast<GLint>(CLAMP_TO_EDGE));
+      g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, static_cast<GLint>(CLAMP_TO_EDGE));
+      mW = w;
+      mH = h;
+    }
+    g.CopyTexSubImage2D(TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+    g.UseProgram(mProgram);
+    g.Uniform1i(mUTex, 0);
+    g.Uniform1i(mUMode, mode);
+    g.Uniform1f(mUAmount, amount);
+    g.BindVertexArray(mVao);
+    g.DrawArrays(TRIANGLES, 0, 3);
+    const GLenum err = g.GetError();
+
+    // put everything back exactly as the game had it
+    g.BindVertexArray(static_cast<GLuint>(vao));
+    g.UseProgram(static_cast<GLuint>(prog));
+    g.BindTexture(TEXTURE_2D, static_cast<GLuint>(tex0));
+    g.BindSampler(0, static_cast<GLuint>(sampler0));
+    g.ActiveTexture(static_cast<GLenum>(activeTex));
+    g.BindFramebuffer(DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFb));
+    g.BindFramebuffer(READ_FRAMEBUFFER, static_cast<GLuint>(readFb));
+    g.Viewport(vp[0], vp[1], vp[2], vp[3]);
+    g.ColorMask(cm[0], cm[1], cm[2], cm[3]);
+    auto restore = [&g](GLenum cap, GLboolean on) { if (on) g.Enable(cap); else g.Disable(cap); };
+    restore(BLEND, blend); restore(DEPTH_TEST, depth); restore(SCISSOR_TEST, scissor);
+    restore(CULL_FACE, cull); restore(STENCIL_TEST, stencil); restore(SAMPLE_ALPHA_TO_COVERAGE, a2c);
+
+    if (err != 0) {
+      if (++mErrors >= 3) return false;  // three bad frames in a row: give up
+    } else {
+      mErrors = 0;
+    }
+    return true;
+  }
+
+private:
+  const void *mContext = nullptr;
+  GLuint mProgram = 0, mTexture = 0, mVao = 0;
+  GLint mUTex = -1, mUMode = -1, mUAmount = -1;
+  int mW = 0, mH = 0, mErrors = 0;
+
+  static GLuint compile(const Gl &g, GLenum type, const char *src) {
+    const GLuint s = g.CreateShader(type);
+    if (!s) return 0;
+    g.ShaderSource(s, 1, &src, nullptr);
+    g.CompileShader(s);
+    GLint ok = 0;
+    g.GetShaderiv(s, COMPILE_STATUS, &ok);
+    if (!ok) { g.DeleteShader(s); return 0; }
+    return s;
+  }
+
+  bool build(const Gl &g) {
+    const GLuint vs = compile(g, VERTEX_SHADER, kVertex);
+    const GLuint fs = compile(g, FRAGMENT_SHADER, kFragment);
+    if (!vs || !fs) return false;
+    const GLuint p = g.CreateProgram();
+    if (!p) return false;
+    g.AttachShader(p, vs);
+    g.AttachShader(p, fs);
+    g.LinkProgram(p);
+    g.DeleteShader(vs);
+    g.DeleteShader(fs);
+    GLint ok = 0;
+    g.GetProgramiv(p, LINK_STATUS, &ok);
+    if (!ok) return false;
+    mUTex = g.GetUniformLocation(p, "uTex");
+    mUMode = g.GetUniformLocation(p, "uMode");
+    mUAmount = g.GetUniformLocation(p, "uAmount");
+    g.GenTextures(1, &mTexture);
+    g.GenVertexArrays(1, &mVao);
+    if (!mTexture || !mVao) return false;
+    mProgram = p;
+    mW = mH = 0;
+    return true;
+  }
+};
+
+// ---- loading the real GL / EGL functions
+inline void *findSymbol(const char *name) {
+  static void *libs[3] = {nullptr, nullptr, nullptr};
+  static bool opened = false;
+  if (!opened) {
+    opened = true;
+    libs[0] = dlopen("libGLESv3.so", RTLD_NOW);
+    libs[1] = dlopen("libGLESv2.so", RTLD_NOW);
+    libs[2] = dlopen("libEGL.so", RTLD_NOW);
+  }
+  for (void *h : libs)
+    if (h)
+      if (void *s = dlsym(h, name)) return s;
+  return dlsym(RTLD_DEFAULT, name);
+}
+
+template <class F> inline bool load(F &fn, const char *name) {
+  fn = reinterpret_cast<F>(findSymbol(name));
+  return fn != nullptr;
+}
+
+inline bool loadGl(Gl &g) {
+  return load(g.GetIntegerv, "glGetIntegerv") && load(g.GetBooleanv, "glGetBooleanv") && load(g.IsEnabled, "glIsEnabled") &&
+         load(g.Enable, "glEnable") && load(g.Disable, "glDisable") && load(g.GenTextures, "glGenTextures") &&
+         load(g.BindTexture, "glBindTexture") && load(g.TexImage2D, "glTexImage2D") && load(g.TexParameteri, "glTexParameteri") &&
+         load(g.CopyTexSubImage2D, "glCopyTexSubImage2D") && load(g.ActiveTexture, "glActiveTexture") &&
+         load(g.CreateShader, "glCreateShader") && load(g.ShaderSource, "glShaderSource") && load(g.CompileShader, "glCompileShader") &&
+         load(g.GetShaderiv, "glGetShaderiv") && load(g.CreateProgram, "glCreateProgram") && load(g.AttachShader, "glAttachShader") &&
+         load(g.LinkProgram, "glLinkProgram") && load(g.GetProgramiv, "glGetProgramiv") && load(g.UseProgram, "glUseProgram") &&
+         load(g.GetUniformLocation, "glGetUniformLocation") && load(g.Uniform1i, "glUniform1i") && load(g.Uniform1f, "glUniform1f") &&
+         load(g.DeleteShader, "glDeleteShader") && load(g.GenVertexArrays, "glGenVertexArrays") &&
+         load(g.BindVertexArray, "glBindVertexArray") && load(g.DrawArrays, "glDrawArrays") && load(g.Viewport, "glViewport") &&
+         load(g.BindFramebuffer, "glBindFramebuffer") && load(g.ColorMask, "glColorMask") && load(g.GetError, "glGetError") &&
+         load(g.BindSampler, "glBindSampler");
+}
+
+using SwapFn = unsigned int (*)(void *, void *);
+inline SwapFn gSwapOrig = nullptr;
+inline Gl gGl;
+inline bool gGlLoaded = false;
+inline Renderer gRenderer;
+inline void *(*gGetContext)() = nullptr;
+inline unsigned int (*gQuerySurface)(void *, void *, int, int *) = nullptr;
+
+// Replacement for eglSwapBuffers: runs on the game's render thread, once per frame.
+inline unsigned int swapDetour(void *dpy, void *surface) {
+  gSeenMs = steadyMs();
+  const int mode = gMode.load();
+  if (mode != 0 && !gBroken) {
+    if (!gGlLoaded) {
+      gGlLoaded = loadGl(gGl) && load(gGetContext, "eglGetCurrentContext") && load(gQuerySurface, "eglQuerySurface");
+      if (!gGlLoaded) gBroken = true;
+    }
+    if (gGlLoaded) {
+      int w = 0, h = 0;
+      const void *ctx = gGetContext();
+      const bool sized = ctx && gQuerySurface(dpy, surface, 0x3057, &w) && gQuerySurface(dpy, surface, 0x3056, &h);  // EGL_WIDTH / EGL_HEIGHT
+      if (sized && w >= 16 && h >= 16) {
+        if (!gRenderer.draw(gGl, ctx, w, h, mode, static_cast<float>(gAmount.load()) / 100.f)) gBroken = true;
+      }
+    }
+  }
+  return gSwapOrig ? gSwapOrig(dpy, surface) : 0;
+}
+
+} // namespace glfx
+// END glfx
+
 // ------------------------------------------------------------ saved settings
 // Plain "key=value" lines in <mod config dir>/jumpscare_settings.txt.
 struct SavedSettings {
   int character = kRandom, interval = 30, chance = 20, effect = 15, darkness = 80, redStrength = 85;
-  bool swapRB = false, keyHook = false;
+  bool swapRB = false, keyHook = false, glfx = false;
 };
 
 std::filesystem::path settingsPath() {
@@ -589,12 +1098,13 @@ SavedSettings readSettings(const std::filesystem::path &path) {
     if (eq == std::string::npos) continue;
     const std::string key = line.substr(0, eq);
     const std::string value = line.substr(eq + 1);
-    if (key == kCharKey) s.character = std::clamp(parseInt(value, s.character), 0, 3);
+    if (key == kCharKey) s.character = std::clamp(parseInt(value, s.character), 0, 5);
     else if (key == kIntervalKey) s.interval = std::clamp(parseInt(value, s.interval), 5, 300);
     else if (key == kChanceKey) s.chance = std::clamp(parseInt(value, s.chance), 0, 100);
     else if (key == kEffectKey) s.effect = std::clamp(parseInt(value, s.effect), 5, 120);
     else if (key == kSwapKey) s.swapRB = parseBool(value, s.swapRB);
     else if (key == kKeyHookKey) s.keyHook = parseBool(value, s.keyHook);
+    else if (key == kGlKey) s.glfx = parseBool(value, s.glfx);
     else if (key == kDarkKey) s.darkness = std::clamp(parseInt(value, s.darkness), 10, 100);
     else if (key == kRedKey) s.redStrength = std::clamp(parseInt(value, s.redStrength), 10, 100);
   }
@@ -613,6 +1123,7 @@ bool writeSettings(const std::filesystem::path &path, const SavedSettings &s) {
       << kEffectKey << '=' << s.effect << '\n'
       << kSwapKey << '=' << (s.swapRB ? "true" : "false") << '\n'
       << kKeyHookKey << '=' << (s.keyHook ? "true" : "false") << '\n'
+      << kGlKey << '=' << (s.glfx ? "true" : "false") << '\n'
       << kDarkKey << '=' << s.darkness << '\n'
       << kRedKey << '=' << s.redStrength << '\n';
   return static_cast<bool>(out);
@@ -644,7 +1155,7 @@ public:
             .defaultEnabled(false)
             .onToggle(onModuleToggle)
             .config(kCharKey, "Character", pl::modmenu::ConfigType::Radio,
-                    std::to_string(mChar.load()), "Random,Foxy,Springtrap,DarkmanMint")
+                    std::to_string(mChar.load()), "Random,Foxy,Springtrap,DarkmanMint,Puppet,Judy")
             .config(kIntervalKey, "Check every (seconds)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mInterval.load()), "5", "300")
             .config(kChanceKey, "Chance per check (%)", pl::modmenu::ConfigType::SliderInt,
@@ -659,6 +1170,9 @@ public:
                     mSwapRB ? "true" : "false")
             .config(kKeyHookKey, "Keyboard key swap (experimental)", pl::modmenu::ConfigType::Toggle,
                     mKeyHook ? "true" : "false")
+            .config(kGlKey, "GL screen effects (experimental)", pl::modmenu::ConfigType::Toggle,
+                    mGl ? "true" : "false")
+            .config(kTestKey, "Test: play a jumpscare now (switch on)", pl::modmenu::ConfigType::Toggle, "false")
             .config(kSurveyKey, "Debug: input survey (writes input_survey.txt)",
                     pl::modmenu::ConfigType::Toggle, "false")
             .onConfigChanged(onConfigChanged)
@@ -717,11 +1231,18 @@ private:
   std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15}, mDark{80}, mRed{85};
   std::atomic_bool mSwapRB{false};
   std::atomic_bool mKeyHook{false};       // user allows the keyboard-swap hook
+  std::atomic_bool mGl{false};            // user allows the GL screen effects
+  std::atomic_bool mGlTried{false};
   std::atomic_bool mKeyHookTried{false};
   std::atomic_bool mKeyHooked{false};
   std::atomic_bool mBlocked[10] = {};     // touch pointers whose press started on a blocked button
   std::atomic<long long> mDirtyAtMs{0};  // 0 = nothing to save
   std::atomic_bool mSurvey{false};
+  std::atomic_bool mTestNow{false};
+  Audio mAudio;
+  std::mutex mClipMutex;
+  std::map<std::string, Clip> mClips;           // loaded clips by name
+  std::map<std::string, bool> mClipLoading;     // names being loaded right now / already tried
   std::atomic_bool mInputHooked{false};
   std::mutex mSurveyMutex;
   std::string mSurveyMsg, mSurveyPathsMsg;  // shown on screen for a while after the survey
@@ -744,14 +1265,14 @@ private:
   void loadSaved() {
     const SavedSettings s = readSettings(settingsPath());
     mChar = s.character; mInterval = s.interval; mChance = s.chance;
-    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength; mKeyHook = s.keyHook;
+    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength; mKeyHook = s.keyHook; mGl = s.glfx;
   }
 
   void flushSettings() {
     if (mDirtyAtMs.exchange(0) == 0) return;
     SavedSettings s;
     s.character = mChar; s.interval = mInterval; s.chance = mChance;
-    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.keyHook = mKeyHook;
+    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.keyHook = mKeyHook; s.glfx = mGl;
     if (!writeSettings(settingsPath(), s))
       getSelf().getLogger().warn("Could not save settings");
   }
@@ -774,7 +1295,9 @@ private:
     } else {
       mActive = false;
       mScramble = false;
+      glfx::gMode = 0;
       mReset = true;
+      mAudio.stop();
       clearOverlay();
     }
     getSelf().getLogger().info(enabled ? "Module enabled" : "Module disabled");
@@ -830,6 +1353,37 @@ private:
     }).detach();
   }
 
+  // Loads a character's clip on a background thread (once). Safe to call as often as you like.
+  void preloadClip(int chara) {
+    const std::string name = clipName(chara);
+    if (name.empty()) return;
+    {
+      std::lock_guard<std::mutex> lock(mClipMutex);
+      if (mClipLoading[name]) return;
+      mClipLoading[name] = true;
+    }
+    std::thread([this, name] {
+      Clip clip;
+      const bool ok = loadClipFile(name, clip);
+      std::lock_guard<std::mutex> lock(mClipMutex);
+      if (ok) {
+        mClips[name] = std::move(clip);
+        getSelf().getLogger().info("Clip loaded");
+      } else {
+        getSelf().getLogger().warn("Clip not found or broken (resources/<name>.jsc)");
+      }
+    }).detach();
+  }
+
+  bool getClip(int chara, Clip &out) {
+    const std::string name = clipName(chara);
+    std::lock_guard<std::mutex> lock(mClipMutex);
+    const auto it = mClips.find(name);
+    if (it == mClips.end()) return false;
+    out = it->second;
+    return true;
+  }
+
   // Touch players: while the effect runs, presses that start on the attack / jump / sneak buttons are eaten.
 public:
   bool shouldBlockTouch(const pl::input::TouchEvent &e) {
@@ -878,6 +1432,25 @@ public:
   }
 
 private:
+  void installSwapHook() {
+    if (mGlTried.exchange(true)) return;
+    void *target = glfx::findSymbol("eglSwapBuffers");
+    if (!target) {
+      glfx::gBroken = true;
+      getSelf().getLogger().warn("GL effects: eglSwapBuffers not found");
+      return;
+    }
+    const int rc = pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(target),
+                                    reinterpret_cast<pl::memory::FuncPtr>(&glfx::swapDetour),
+                                    reinterpret_cast<pl::memory::FuncPtr *>(&glfx::gSwapOrig));
+    if (rc != 0 || !glfx::gSwapOrig) {
+      glfx::gBroken = true;
+      getSelf().getLogger().warn("GL effects: hook failed");
+      return;
+    }
+    getSelf().getLogger().info("GL effects: hook installed");
+  }
+
   void installKeyHook() {
     if (mKeyHookTried.exchange(true)) return;
     const char *name = "Java_com_mojang_minecraftpe_MainActivity_nativeKeyHandler";
@@ -898,6 +1471,10 @@ private:
 
   void handleConfig(std::string_view id, std::string_view key, std::string_view value) {
     if (id != kModuleId) return;
+    if (key == kTestKey) {
+      if (parseBool(value, false)) mTestNow = true;
+      return;
+    }
     if (key == kSurveyKey) {
       const bool on = parseBool(value, false);
       mSurvey = on;
@@ -910,6 +1487,7 @@ private:
     else if (key == kEffectKey) mEffect = std::clamp(parseInt(value, mEffect.load()), 5, 120);
     else if (key == kSwapKey) mSwapRB = parseBool(value, mSwapRB.load());
     else if (key == kKeyHookKey) mKeyHook = parseBool(value, mKeyHook.load());
+    else if (key == kGlKey) mGl = parseBool(value, mGl.load());
     else if (key == kDarkKey) mDark = std::clamp(parseInt(value, mDark.load()), 10, 100);
     else if (key == kRedKey) mRed = std::clamp(parseInt(value, mRed.load()), 10, 100);
     else return;
@@ -925,6 +1503,7 @@ private:
     if (!mRunning.exchange(false)) return;
     if (mWorker.joinable()) mWorker.join();
     mScramble = false;  // never leave keys swapped / buttons blocked behind
+    glfx::gMode = 0;    // and never leave a screen effect on
   }
 
   void workerLoop() {
@@ -932,6 +1511,9 @@ private:
     std::mt19937 rng{std::random_device{}()};
     Phase phase = Phase::Idle;
     int chara = kFoxy;
+    int nextChara = 0;       // who appears next (picked early so the clip can be loaded in advance)
+    Clip clip;               // clip being played (clip.frames == 0 -> placeholder flash)
+    double scareMs = kScareMs;
     auto phaseStart = clock::now();
     bool drawing = false;
 
@@ -939,34 +1521,70 @@ private:
       if (mReset.exchange(false)) {
         phase = Phase::Idle;
         phaseStart = clock::now();
+        nextChara = 0;
+        mAudio.stop();
       }
       std::vector<pl::modmenu::DrawCommand> cmds;
+      int glMode = 0, glAmt = 0;  // screen effect asked of the GL hook this round (0 = none)
+      if (mActive && mGl && !mGlTried) installSwapHook();
       if (mActive) {
         const auto now = clock::now();
         const double sinceMs = std::chrono::duration<double, std::milli>(now - phaseStart).count();
         const bool swap = mSwapRB.load();
 
         switch (phase) {
-          case Phase::Idle:
-            if (sinceMs >= mInterval.load() * 1000.0) {
+          case Phase::Idle: {
+            // Decide early who comes next and load that clip while we wait.
+            const int wanted = mChar.load();
+            if (nextChara == 0 || (wanted != kRandom && nextChara != wanted)) {
+              nextChara = wanted == kRandom ? std::uniform_int_distribution<int>(kFoxy, kJudy)(rng) : wanted;
+              preloadClip(nextChara);
+            }
+            const bool testNow = mTestNow.exchange(false);
+            bool trigger = testNow;
+            if (!trigger && sinceMs >= mInterval.load() * 1000.0) {
               phaseStart = now;  // a failed roll also restarts the count
-              const int roll = std::uniform_int_distribution<int>(1, 100)(rng);
-              if (roll <= mChance.load()) {
-                const int pick = mChar.load();
-                chara = pick == kRandom ? std::uniform_int_distribution<int>(kFoxy, kDarkman)(rng) : pick;
-                phase = Phase::Scare;
+              trigger = std::uniform_int_distribution<int>(1, 100)(rng) <= mChance.load();
+            }
+            if (trigger) {
+              chara = nextChara;
+              nextChara = 0;
+              clip = Clip{};
+              scareMs = kScareMs;
+              if (getClip(chara, clip) && clip.frames > 0) {
+                scareMs = 1000.0 * clip.frames / clip.fps;
+                if (!clip.audioPath.empty()) mAudio.start(clip.audioPath);  // returns once the sound is playing
               }
+              phase = Phase::Scare;
+              phaseStart = clock::now();  // the picture starts together with the sound
             }
             break;
+          }
 
-          case Phase::Scare:
-            // Placeholder for the video clip (step 2): magenta full-screen flash.
-            cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 255, 255, 0, 255)));
-            if (sinceMs >= kScareMs) {
+          case Phase::Scare: {
+            const double scareSince = std::chrono::duration<double, std::milli>(clock::now() - phaseStart).count();
+            if (clip.frames > 0) {
+              const int frame = std::min(clip.frames - 1, static_cast<int>(scareSince * clip.fps / 1000.0));
+              const auto size = pl::modmenu::getHudSurfaceSize();
+              const float sw = size.width > 0 ? size.width : 1600.f, sh = size.height > 0 ? size.height : 720.f;
+              const float scale = std::max(sw / clip.w, sh / clip.h);  // fill the screen
+              const float dw = clip.w * scale, dh = clip.h * scale;
+              pl::modmenu::DrawCommand img;
+              img.type = pl::modmenu::DrawCommandType::Image;
+              img.x = (sw - dw) / 2.f; img.y = (sh - dh) / 2.f; img.w = dw; img.h = dh;
+              img.color = 0xFFFFFFFFu;
+              img.imageId = clip.ids[static_cast<size_t>(frame)];
+              cmds.push_back(img);
+            } else {
+              // No clip file for this character: magenta full-screen flash instead.
+              cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 255, 255, 0, 255)));
+            }
+            if (scareSince >= scareMs) {
               phase = Phase::Effect;
-              phaseStart = now;
+              phaseStart = clock::now();
             }
             break;
+          }
 
           case Phase::Effect: {
             const double totalMs = mEffect.load() * 1000.0;
@@ -977,11 +1595,20 @@ private:
               break;
             }
             const double leftMs = totalMs - sinceMs;
+            const bool useGl = mGl.load() && glfx::alive();  // the real thing, if the hook is really running
             if (chara == kSpringtrap) {
               // Instant black, hold, then fade back in over the last second.
               const double maxAlpha = 255.0 * mDark.load() / 100.0;
               const int alpha = leftMs >= kFadeMs ? static_cast<int>(maxAlpha) : static_cast<int>(maxAlpha * leftMs / kFadeMs);
-              cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, alpha, 0, 0, 0)));
+              if (useGl) { glMode = 3; glAmt = alpha * 100 / 255; }
+              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, alpha, 0, 0, 0)));
+            } else if (chara == kPuppet) {
+              // The Puppet: washed-out grey veil for now (a true black-and-white screen needs the GL step).
+              if (useGl) { glMode = 1; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
+              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 150, 128, 128, 128)));
+            } else if (chara == kJudy) {
+              // Judy: all colours inverted (needs the GL effects switch; without it only the timer shows).
+              if (useGl) { glMode = 2; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
             } else if (chara == kDarkman) {
               // DarkmanMint: no colour change; the blocked on-screen buttons are shaded so the player can see them.
               const float w = pl::modmenu::getHudSurfaceSize().width > 0 ? pl::modmenu::getHudSurfaceSize().width : 1600.f;
@@ -995,19 +1622,23 @@ private:
               const double pulse = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979 * 1.5 * sinceMs / 1000.0));
               double strength = (255.0 * mRed.load() / 100.0) * (0.6 + 0.4 * pulse);
               if (leftMs < kFadeMs) strength *= leftMs / kFadeMs;
-              cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, static_cast<int>(strength), 255, 0, 0)));
+              if (useGl) { glMode = 4; glAmt = static_cast<int>(strength * 100.0 / 255.0); }
+              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, static_cast<int>(strength), 255, 0, 0)));
             }
             // Time-left bar (text countdown comes in a later step).
             const float frac = static_cast<float>(leftMs / totalMs);
             cmds.push_back(rect(20.f, 20.f, 600.f, 14.f, argb(swap, 120, 0, 0, 0)));
             cmds.push_back(rect(20.f, 20.f, 600.f * frac, 14.f, argb(swap, 255, 255, 255, 255)));
             cmds.push_back(label(20.f, 42.f, 30.f, argb(swap, 255, 255, 255, 255),
-                                 std::string(chara == kSpringtrap ? "Springtrap " : chara == kDarkman ? "DarkmanMint " : "Foxy ") + mmss(leftMs)));
+                                 std::string(displayName(chara)) + mmss(leftMs)));
             break;
           }
         }
 
       }
+
+      glfx::gAmount = std::clamp(glAmt, 0, 100);
+      glfx::gMode = (mActive && phase == Phase::Effect) ? glMode : 0;
 
       {
         const bool scramble = mActive && phase == Phase::Effect && chara == kDarkman;
@@ -1038,7 +1669,7 @@ private:
         drawing = false;
       }
       saveIfIdle();
-      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+      std::this_thread::sleep_for(std::chrono::milliseconds(phase == Phase::Scare ? 12 : 33));
     }
   }
 };
@@ -1049,5 +1680,10 @@ std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b,
 }
 
 } // namespace
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
+  gVm = vm;
+  return JNI_VERSION_1_6;
+}
 
 PL_REGISTER_MOD(JumpscareMod, JumpscareMod::instance())

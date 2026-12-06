@@ -536,13 +536,29 @@ uint32_t argb(bool swapRB, int a, int r, int g, int b) {
 }
 
 pl::modmenu::DrawCommand rect(float x, float y, float w, float h, uint32_t color) {
-  return {.type = pl::modmenu::DrawCommandType::RectFilled, .x = x, .y = y, .w = w, .h = h,
-          .color = color};
+  return {.type = pl::modmenu::DrawCommandType::RectFilled,
+          .x = x,
+          .y = y,
+          .w = w,
+          .h = h,
+          .color = color,
+          .imageId = {},
+          .text = {},
+          .fontId = {},
+          .size = 0.f};
 }
 
 pl::modmenu::DrawCommand label(float x, float y, float size, uint32_t color, std::string text) {
-  return {.type = pl::modmenu::DrawCommandType::Text, .x = x, .y = y, .color = color, .size = size,
-          .text = std::move(text), .fontId = kFontId};
+  return {.type = pl::modmenu::DrawCommandType::Text,
+          .x = x,
+          .y = y,
+          .w = 0.f,
+          .h = 0.f,
+          .color = color,
+          .imageId = {},
+          .text = std::move(text),
+          .fontId = kFontId,
+          .size = size};
 }
 
 std::string mmss(double ms) {
@@ -1359,7 +1375,7 @@ private:
     if (mDirtyAtMs.exchange(0) == 0) return;
     SavedSettings s;
     s.character = mChar; s.interval = mInterval; s.chance = mChance;
-    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.keyHook = mKeyHook; s.glfx = mGl;
+    s.effect = mEffect; s.swapRB = s.swapRB; s.darkness = mDark; s.redStrength = mRed; s.keyHook = mKeyHook; s.glfx = mGl;
     if (!writeSettings(settingsPath(), s))
       getSelf().getLogger().warn("Could not save settings");
   }
@@ -1722,4 +1738,108 @@ private:
               // Effect over: back to normal, and the chance count restarts from zero.
               phase = Phase::Idle;
               phaseStart = now;
-             
+              break;
+            }
+            const double leftMs = totalMs - sinceMs;
+            const bool useGl = mGl.load() && glfx::alive();  // the real thing, if the hook is really running
+            if (chara == kSpringtrap) {
+              // Springtrap: the blur creeps in over the first 2.5 seconds (never faster), holds at full strength,
+              // then eases off over the last 1.5 seconds. While the camera turns, part of the last frame stays on screen.
+              const double ramp = std::min(1.0, sinceMs / kBlurRampMs);
+              const double ease = leftMs >= 1.5 * kFadeMs ? 1.0 : leftMs / (1.5 * kFadeMs);
+              const int pct = static_cast<int>(mDark.load() * ramp * ease);
+              if (useGl) { glMode = 3; glAmt = pct; glFeed = static_cast<int>(92.0 * pct / 100.0); }
+              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, pct * 200 / 100, 255, 255, 255)));  // white glare only
+            } else if (chara == kPuppet) {
+              // The Puppet: washed-out grey veil for now (a true black-and-white screen needs the GL step).
+              if (useGl) { glMode = 1; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
+              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 150, 128, 128, 128)));
+            } else if (chara == kJudy) {
+              // Judy: all colours inverted (needs the GL effects switch; without it only the timer shows).
+              if (useGl) { glMode = 2; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
+            } else if (chara == kDarkman) {
+              // DarkmanMint: no colour change; the blocked on-screen buttons are shaded so the player can see them.
+              const float w = pl::modmenu::getHudSurfaceSize().width > 0 ? pl::modmenu::getHudSurfaceSize().width : 1600.f;
+              const float h = pl::modmenu::getHudSurfaceSize().height > 0 ? pl::modmenu::getHudSurfaceSize().height : 720.f;
+              for (int zi = 0; zi < kZoneCount; ++zi) {
+                if (!mZoneOn[zi]) continue;
+                const Zone &z = kZones[zi];
+                const float r = z.r * h;
+                cmds.push_back(rect(z.cx * w - r, z.cy * h - r, 2.f * r, 2.f * r, argb(swap, 130, 0, 0, 0)));
+              }
+              std::string blockedText;
+              {
+                std::lock_guard<std::mutex> lock(mBlockMutex);
+                blockedText = mBlockedText;
+              }
+              if (!blockedText.empty()) cmds.push_back(label(20.f, 78.f, 22.f, argb(swap, 255, 200, 120), blockedText));
+            } else {
+              // Foxy: red light pulsing 1.5 times per second, fading out in the last second.
+              const double pulse = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979 * 1.5 * sinceMs / 1000.0));
+              double strength = (255.0 * mRed.load() / 100.0) * (0.6 + 0.4 * pulse);
+              if (leftMs < kFadeMs) strength *= leftMs / kFadeMs;
+              if (useGl) { glMode = 4; glAmt = static_cast<int>(strength * 100.0 / 255.0); }
+              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, static_cast<int>(strength), 255, 0, 0)));
+            }
+            // Time-left bar (text countdown comes in a later step).
+            const float frac = static_cast<float>(leftMs / totalMs);
+            cmds.push_back(rect(20.f, 20.f, 600.f, 14.f, argb(swap, 120, 0, 0, 0)));
+            cmds.push_back(rect(20.f, 20.f, 600.f * frac, 14.f, argb(swap, 255, 255, 255, 255)));
+            cmds.push_back(label(20.f, 42.f, 30.f, argb(swap, 255, 255, 255, 255),
+                                 std::string(displayName(chara)) + mmss(leftMs)));
+            break;
+          }
+        }
+      }
+
+      glfx::gAmount = std::clamp(glAmt, 0, 100);
+      glfx::gFeedback = std::clamp(glFeed, 0, 100);
+      glfx::gMode = (mActive && phase == Phase::Effect) ? glMode : 0;
+
+      {
+        const bool scramble = mActive && phase == Phase::Effect && chara == kDarkman;
+        mScramble = scramble;
+        if (scramble && mKeyHook && !mKeyHookTried) installKeyHook();
+      }
+
+      if (nowMs() < mSurveyMsgUntil.load()) {
+        std::string msg, where;
+        {
+          std::lock_guard<std::mutex> lock(mSurveyMutex);
+          msg = mSurveyMsg;
+          where = mSurveyPathsMsg;
+        }
+        cmds.push_back(rect(20.f, 80.f, 1500.f, 100.f, argb(false, 200, 0, 0, 0)));
+        cmds.push_back(label(30.f, 88.f, 26.f, argb(false, 255, 255, 255, 255), msg));
+        // The path can be long, so it is split over two lines.
+        const size_t cut = std::min<size_t>(where.size(), 95);
+        cmds.push_back(label(30.f, 120.f, 18.f, argb(false, 255, 200, 255, 200), where.substr(0, cut)));
+        if (where.size() > cut) cmds.push_back(label(30.f, 145.f, 18.f, argb(false, 255, 200, 255, 200), where.substr(cut)));
+      }
+
+      if (!cmds.empty()) {
+        pl::modmenu::submitDrawCommands(kModuleId, cmds);
+        drawing = true;
+      } else if (drawing) {
+        clearOverlay();
+        drawing = false;
+      }
+      saveIfIdle();
+      std::this_thread::sleep_for(std::chrono::milliseconds(phase == Phase::Scare ? 12 : 33));
+    }
+  }
+};
+
+std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d) {
+  if (JumpscareMod::instance().filterKey(a, b, c)) return 0;  // blocked key: the game is not told
+  return gKeyOrig ? gKeyOrig(env, thiz, a, b, c, d) : 0;
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
+  gVm = vm;
+  return JNI_VERSION_1_6;
+}
+
+PL_REGISTER_MOD(JumpscareMod, JumpscareMod::instance())

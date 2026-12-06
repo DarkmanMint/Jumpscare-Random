@@ -536,29 +536,13 @@ uint32_t argb(bool swapRB, int a, int r, int g, int b) {
 }
 
 pl::modmenu::DrawCommand rect(float x, float y, float w, float h, uint32_t color) {
-  return {.type = pl::modmenu::DrawCommandType::RectFilled,
-          .x = x,
-          .y = y,
-          .w = w,
-          .h = h,
-          .color = color,
-          .imageId = {},
-          .text = {},
-          .fontId = {},
-          .size = 0.f};
+  return {.type = pl::modmenu::DrawCommandType::RectFilled, .x = x, .y = y, .w = w, .h = h,
+          .color = color};
 }
 
 pl::modmenu::DrawCommand label(float x, float y, float size, uint32_t color, std::string text) {
-  return {.type = pl::modmenu::DrawCommandType::Text,
-          .x = x,
-          .y = y,
-          .w = 0.f,
-          .h = 0.f,
-          .color = color,
-          .imageId = {},
-          .text = std::move(text),
-          .fontId = kFontId,
-          .size = size};
+  return {.type = pl::modmenu::DrawCommandType::Text, .x = x, .y = y, .color = color, .size = size,
+          .text = std::move(text), .fontId = kFontId};
 }
 
 std::string mmss(double ms) {
@@ -1375,7 +1359,7 @@ private:
     if (mDirtyAtMs.exchange(0) == 0) return;
     SavedSettings s;
     s.character = mChar; s.interval = mInterval; s.chance = mChance;
-    s.effect = mEffect; s.swapRB = s.swapRB; s.darkness = mDark; s.redStrength = mRed; s.keyHook = mKeyHook; s.glfx = mGl;
+    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.keyHook = mKeyHook; s.glfx = mGl;
     if (!writeSettings(settingsPath(), s))
       getSelf().getLogger().warn("Could not save settings");
   }
@@ -1772,7 +1756,7 @@ private:
                 std::lock_guard<std::mutex> lock(mBlockMutex);
                 blockedText = mBlockedText;
               }
-              if (!blockedText.empty()) cmds.push_back(label(20.f, 78.f, 22.f, argb(swap, 255, 200, 120), blockedText));
+              if (!blockedText.empty()) cmds.push_back(label(20.f, 78.f, 22.f, argb(swap, 255, 255, 200, 120), blockedText));
             } else {
               // Foxy: red light pulsing 1.5 times per second, fading out in the last second.
               const double pulse = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979 * 1.5 * sinceMs / 1000.0));
@@ -1790,6 +1774,7 @@ private:
             break;
           }
         }
+
       }
 
       glfx::gAmount = std::clamp(glAmt, 0, 100);

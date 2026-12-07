@@ -473,6 +473,7 @@ namespace fs = std::filesystem;
 
 constexpr const char *kModuleId = "random_jumpscare.module";
 constexpr const char *kFontId = "rj_font";
+constexpr const char *kResetKey = "resetSafety";    // lets the crash guard allow GL / keyboard blocking again
 constexpr const char *kSurveyKey = "survey";        // debug switch, never saved
 constexpr const char *kGlKey = "glfx";              // GL screen effects (experimental)
 constexpr const char *kKeyHookKey = "keyHook";      // allow the keyboard-swap hook (test it first)
@@ -484,7 +485,8 @@ constexpr const char *kEffectKey = "effectTime";    // seconds the effect lasts
 constexpr const char *kSwapKey = "swapRB";          // use if red shows up as blue
 constexpr const char *kDarkKey = "darkness";        // Springtrap: how black the screen gets (%)
 constexpr const char *kRedKey = "redStrength";      // Foxy: how strong the red is (%)
-constexpr const char *kPuppetKey = "puppetGlare";   // The Puppet: how blinding the glare is (%)
+constexpr const char *kPuppetKey = "puppetGlare";   // (old setting, no longer shown)
+constexpr const char *kFlipKey = "flipChance";      // DarkmanMint: chance of the upside-down screen (%)
 
 constexpr int kRandom = 0;
 constexpr int kFoxy = 1;
@@ -495,7 +497,8 @@ constexpr int kJudy = 5;
 
 constexpr double kScareMs = 1500.0;  // placeholder jumpscare length (step 2: the real clip)
 constexpr double kFadeMs = 1000.0;
-constexpr double kBlurRampMs = 2500.0;  // Springtrap: how slowly the blur builds up   // Springtrap fade-back-in
+constexpr double kBlurRampMs = 2500.0;
+constexpr double kFlipMs = 10000.0;     // DarkmanMint: how long the screen stays upside-down  // Springtrap: how slowly the blur builds up   // Springtrap fade-back-in
 
 bool parseBool(std::string_view v, bool fallback) {
   if (v == "true" || v == "1" || v == "on") return true;
@@ -908,7 +911,9 @@ uniform float uFeed;
 in vec2 vUv;
 out vec4 oColor;
 void main() {
-  vec3 c = texture(uTex, vUv).rgb;
+  vec2 uv = vUv;
+  if (uMode == 6) uv.y = 1.0 - uv.y;  // upside-down
+  vec3 c = texture(uTex, uv).rgb;
   float l = dot(c, vec3(0.299, 0.587, 0.114));
   vec3 r = c;
   if (uMode == 1) r = vec3(l);
@@ -1165,10 +1170,168 @@ inline unsigned int swapDetour(void *dpy, void *surface) {
 } // namespace glfx
 // END glfx
 
+// BEGIN popups
+// ------------------------------------------------------------ pop-up windows (DarkmanMint)
+// 3-4 little windows appear one after another, drift around the screen, and vanish by themselves
+// after 2 seconds unless the player taps their X first. Positions are computed from time (not
+// stepped), so they move identically however often the screen is refreshed.
+struct PopupView {
+  float x, y, w, h;       // whole window, titlebar included
+  float titleH;           // height of the titlebar (the X button is a titleH x titleH square at its right end)
+  int image;              // index of the picture to show, or -1 for the plain placeholder
+  double ageMs;           // how long this pop-up has been on screen
+};
+
+class PopupField {
+public:
+  static constexpr double kLifeMs = 2000.0;       // on screen unless closed
+  static constexpr double kStaggerMs = 600.0;     // gap between one pop-up appearing and the next
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mItems.clear();
+  }
+
+  void spawn(std::mt19937 &rng, float screenW, float screenH, int imageCount, double nowMs) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mItems.clear();
+    const int count = 3 + static_cast<int>(rng() % 2);
+    for (int i = 0; i < count; ++i) {
+      Item it;
+      it.h = 0.32f * screenH;
+      it.w = 1.4f * it.h;
+      it.x0 = std::uniform_real_distribution<float>(0.f, std::max(1.f, screenW - it.w))(rng);
+      it.y0 = std::uniform_real_distribution<float>(0.f, std::max(1.f, screenH - it.h))(rng);
+      const float speed = std::uniform_real_distribution<float>(180.f, 320.f)(rng);
+      const float angle = std::uniform_real_distribution<float>(0.f, 6.2831853f)(rng);
+      it.vx = speed * std::cos(angle);
+      it.vy = speed * std::sin(angle);
+      if (std::fabs(it.vx) < 70.f) it.vx = it.vx < 0 ? -70.f : 70.f;
+      if (std::fabs(it.vy) < 70.f) it.vy = it.vy < 0 ? -70.f : 70.f;
+      it.spawnMs = nowMs + i * kStaggerMs;
+      it.image = imageCount > 0 ? static_cast<int>(rng() % static_cast<unsigned>(imageCount)) : -1;
+      it.screenW = screenW;
+      it.screenH = screenH;
+      mItems.push_back(it);
+    }
+  }
+
+  // Pop-ups that are on screen right now.
+  std::vector<PopupView> visible(double nowMs) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    std::vector<PopupView> out;
+    for (const auto &it : mItems) {
+      if (it.closed || nowMs < it.spawnMs || nowMs >= it.spawnMs + kLifeMs) continue;
+      out.push_back(view(it, nowMs));
+    }
+    return out;
+  }
+
+  int count() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return static_cast<int>(mItems.size());
+  }
+
+  // True while at least one pop-up is on screen or still waiting to appear.
+  bool active(double nowMs) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    for (const auto &it : mItems)
+      if (!it.closed && nowMs < it.spawnMs + kLifeMs) return true;
+    return false;
+  }
+
+  // A finger / click went down at (x, y). Returns true if it landed on a pop-up (so the game must not see it).
+  // Hitting the X button closes that pop-up. The newest pop-up is on top, so it is checked first.
+  bool touch(float x, float y, double nowMs) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    for (size_t i = mItems.size(); i-- > 0;) {
+      Item &it = mItems[i];
+      if (it.closed || nowMs < it.spawnMs || nowMs >= it.spawnMs + kLifeMs) continue;
+      const PopupView v = view(it, nowMs);
+      if (x < v.x || x > v.x + v.w || y < v.y || y > v.y + v.h) continue;
+      const float pad = 0.25f * v.titleH;  // a forgiving X: fingers are bigger than buttons
+      if (x >= v.x + v.w - v.titleH - pad && y <= v.y + v.titleH + pad) it.closed = true;
+      return true;
+    }
+    return false;
+  }
+
+private:
+  struct Item {
+    float x0 = 0, y0 = 0, vx = 0, vy = 0, w = 0, h = 0, screenW = 0, screenH = 0;
+    double spawnMs = 0;
+    int image = -1;
+    bool closed = false;
+  };
+  std::mutex mMutex;
+  std::vector<Item> mItems;
+
+  // Bounce between 0 and `range`: position along a path that reflects at both ends.
+  static float bounce(float p, float range) {
+    if (range <= 0.f) return 0.f;
+    const float period = 2.f * range;
+    p = std::fmod(p, period);
+    if (p < 0.f) p += period;
+    return p <= range ? p : period - p;
+  }
+
+  static PopupView view(const Item &it, double nowMs) {
+    const float t = static_cast<float>((nowMs - it.spawnMs) / 1000.0);
+    PopupView v;
+    v.w = it.w;
+    v.h = it.h;
+    v.x = bounce(it.x0 + it.vx * t, std::max(0.f, it.screenW - it.w));
+    v.y = bounce(it.y0 + it.vy * t, std::max(0.f, it.screenH - it.h));
+    v.titleH = 0.16f * it.h;
+    v.image = it.image;
+    v.ageMs = nowMs - it.spawnMs;
+    return v;
+  }
+};
+// END popups
+
+// BEGIN guard
+// ------------------------------------------------------------ crash guard
+// The two risky features (GL screen effects, keyboard blocking) are switched on by default, so each one
+// leaves a small "armed" marker file while it is doing something risky and removes it when that is over.
+// If the game dies in between, the marker is still there at the next start: the feature is then turned
+// off ("tripped") instead of crashing the game again and again. A menu switch resets it.
+struct CrashGuard {
+  std::filesystem::path dir;
+  std::filesystem::path armedPath(const std::string &name) const { return dir / ("guard_" + name + ".armed"); }
+  std::filesystem::path trippedPath(const std::string &name) const { return dir / ("guard_" + name + ".tripped"); }
+
+  // Call once at start-up. true = this feature must stay OFF this session.
+  bool tripped(const std::string &name) const {
+    std::error_code ec;
+    if (std::filesystem::exists(armedPath(name), ec)) {  // the last session died while it was armed
+      std::filesystem::rename(armedPath(name), trippedPath(name), ec);
+      return true;
+    }
+    return std::filesystem::exists(trippedPath(name), ec);
+  }
+  void arm(const std::string &name) const {
+    if (dir.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream(armedPath(name)) << "1";
+  }
+  void disarm(const std::string &name) const {
+    std::error_code ec;
+    std::filesystem::remove(armedPath(name), ec);
+  }
+  void reset(const std::string &name) const {
+    std::error_code ec;
+    std::filesystem::remove(armedPath(name), ec);
+    std::filesystem::remove(trippedPath(name), ec);
+  }
+};
+// END guard
+
 // ------------------------------------------------------------ saved settings
 // Plain "key=value" lines in <mod config dir>/jumpscare_settings.txt.
 struct SavedSettings {
-  int character = kRandom, interval = 30, chance = 20, effect = 15, darkness = 80, redStrength = 85, puppet = 85;
+  int character = kRandom, interval = 30, chance = 20, effect = 15, darkness = 80, redStrength = 85, puppet = 85, flip = 35;
   bool swapRB = false, keyHook = false, glfx = false;
 };
 
@@ -1199,6 +1362,7 @@ SavedSettings readSettings(const std::filesystem::path &path) {
     else if (key == kDarkKey) s.darkness = std::clamp(parseInt(value, s.darkness), 10, 100);
     else if (key == kRedKey) s.redStrength = std::clamp(parseInt(value, s.redStrength), 10, 100);
     else if (key == kPuppetKey) s.puppet = std::clamp(parseInt(value, s.puppet), 10, 100);
+    else if (key == kFlipKey) s.flip = std::clamp(parseInt(value, s.flip), 0, 100);
   }
   return s;
 }
@@ -1218,7 +1382,8 @@ bool writeSettings(const std::filesystem::path &path, const SavedSettings &s) {
       << kGlKey << '=' << (s.glfx ? "true" : "false") << '\n'
       << kDarkKey << '=' << s.darkness << '\n'
       << kRedKey << '=' << s.redStrength << '\n'
-      << kPuppetKey << '=' << s.puppet << '\n';
+      << kPuppetKey << '=' << s.puppet << '\n'
+      << kFlipKey << '=' << s.flip << '\n';
   return static_cast<bool>(out);
 }
 
@@ -1246,6 +1411,23 @@ public:
 
   bool enable() {
     loadSaved();
+    // Release setup: debug options are gone, the risky features start ON unless the last session crashed in them.
+    mGuardDir = settingsPath().parent_path();
+    {
+      const CrashGuard guard{mGuardDir};
+      const bool glTripped = guard.tripped("gl_hook") | guard.tripped("gl_fx");
+      const bool keyTripped = guard.tripped("key_hook") | guard.tripped("key_fx");
+      mGl = !glTripped;
+      mKeyHook = !keyTripped;
+      mSwapRB = false;
+      mSurvey = false;
+      if (glTripped || keyTripped) {
+        std::lock_guard<std::mutex> lock(mSurveyMutex);
+        mSurveyMsg = std::string("Safe mode: ") + (glTripped ? "GL effects " : "") + (keyTripped ? "key blocking " : "") + "switched off after a crash";
+        mSurveyPathsMsg = "Use \"Safety reset\" in the menu, then restart the game, to try again.";
+        mSurveyMsgUntil = nowMs() + 20000;
+      }
+    }
     const bool ok =
         pl::modmenu::ModuleBuilder(kModuleId, "Random Jumpscare")
             .modId(getSelf().getId())
@@ -1262,18 +1444,12 @@ public:
                     std::to_string(mEffect.load()), "5", "120")
             .config(kDarkKey, "Springtrap blur & glare (%)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mDark.load()), "10", "100")
-            .config(kPuppetKey, "The Puppet glare (%)", pl::modmenu::ConfigType::SliderInt,
-                    std::to_string(mPuppet.load()), "10", "100")
+            .config(kFlipKey, "DarkmanMint upside-down chance (%)", pl::modmenu::ConfigType::SliderInt,
+                    std::to_string(mFlip.load()), "0", "100")
             .config(kRedKey, "Foxy red strength (%)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mRed.load()), "10", "100")
-            .config(kSwapKey, "Swap red/blue (if red looks blue)", pl::modmenu::ConfigType::Toggle,
-                    mSwapRB ? "true" : "false")
-            .config(kKeyHookKey, "Keyboard key block (experimental)", pl::modmenu::ConfigType::Toggle,
-                    mKeyHook ? "true" : "false")
-            .config(kGlKey, "GL screen effects (experimental)", pl::modmenu::ConfigType::Toggle,
-                    mGl ? "true" : "false")
             .config(kTestKey, "Test: play a jumpscare now (switch on)", pl::modmenu::ConfigType::Toggle, "false")
-            .config(kSurveyKey, "Debug: input survey (writes input_survey.txt)",
+            .config(kResetKey, "Safety reset: allow GL effects and key blocking again (restart the game)",
                     pl::modmenu::ConfigType::Toggle, "false")
             .onConfigChanged(onConfigChanged)
             .registerModule();
@@ -1301,6 +1477,7 @@ public:
       });
     }
     startWorker();
+    loadPopupImages();
     return true;
   }
 
@@ -1326,6 +1503,11 @@ private:
 public:
   std::atomic_bool mScramble{false};      // DarkmanMint effect is running: keys, clicks and buttons blocked
   KeyFilter mKeys;
+  PopupField mPopups;
+  struct PopupImage { std::string id; int w = 0, h = 0; };
+  std::mutex mPopupImageMutex;
+  std::vector<PopupImage> mPopupImages;        // pictures found in resources/popup_N.pop
+  std::atomic_int mPopupImageCount{0};
   std::atomic_bool mZoneOn[kZoneCount] = {};   // which on-screen zones are blocked this round
   std::atomic_bool mMouseBlock{false};         // mouse clicks blocked this round
   std::mutex mBlockMutex;
@@ -1333,10 +1515,12 @@ public:
 private:
   std::atomic_bool mRunning{false};
   std::atomic_bool mReset{false};
-  std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15}, mDark{80}, mRed{85}, mPuppet{85};
+  std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15}, mDark{80}, mRed{85}, mPuppet{85}, mFlip{35};
   std::atomic_bool mSwapRB{false};
-  std::atomic_bool mKeyHook{false};       // user allows the keyboard-swap hook
-  std::atomic_bool mGl{false};            // user allows the GL screen effects
+  std::atomic_bool mKeyHook{true};        // keyboard blocking allowed (the crash guard can turn it off)
+  std::atomic_bool mGl{true};             // GL screen effects allowed (the crash guard can turn them off)
+  std::filesystem::path mGuardDir;
+  bool mGlHookArmed = false, mGlFxArmed = false, mKeyFxArmed = false;   // worker thread only
   std::atomic_bool mGlTried{false};
   std::atomic_bool mKeyHookTried{false};
   std::atomic_bool mKeyHooked{false};
@@ -1371,14 +1555,14 @@ private:
   void loadSaved() {
     const SavedSettings s = readSettings(settingsPath());
     mChar = s.character; mInterval = s.interval; mChance = s.chance;
-    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength; mPuppet = s.puppet; mKeyHook = s.keyHook; mGl = s.glfx;
+    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength; mPuppet = s.puppet; mFlip = s.flip; mKeyHook = s.keyHook; mGl = s.glfx;
   }
 
   void flushSettings() {
     if (mDirtyAtMs.exchange(0) == 0) return;
     SavedSettings s;
     s.character = mChar; s.interval = mInterval; s.chance = mChance;
-    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.puppet = mPuppet; s.keyHook = mKeyHook; s.glfx = mGl;
+    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.puppet = mPuppet; s.flip = mFlip; s.keyHook = mKeyHook; s.glfx = mGl;
     if (!writeSettings(settingsPath(), s))
       getSelf().getLogger().warn("Could not save settings");
   }
@@ -1511,6 +1695,10 @@ public:
     if (!valid) return false;
     const bool down = e.action == 0 || e.action == 5;
     const bool up = e.action == 1 || e.action == 6 || e.action == 3;
+    if (down && mPopups.touch(e.x, e.y, static_cast<double>(glfx::steadyMs()))) {
+      mBlocked[id] = true;  // the rest of this press (moves, release) belongs to the pop-up too
+      return true;
+    }
     if (down) {
       const auto size = pl::modmenu::getHudSurfaceSize();
       const float w = size.width > 0 ? size.width : 1600.f, h = size.height > 0 ? size.height : 720.f;
@@ -1589,8 +1777,81 @@ private:
     mBlockedText = "Blocked - keys: " + keys + " | buttons: " + buttons;
   }
 
+  // Draws the pop-ups that are on screen right now (on top of everything else).
+  void appendPopupCommands(std::vector<pl::modmenu::DrawCommand> &cmds, double nowMs, bool swap) {
+    const auto views = mPopups.visible(nowMs);
+    if (views.empty()) return;
+    std::vector<PopupImage> images;
+    {
+      std::lock_guard<std::mutex> lock(mPopupImageMutex);
+      images = mPopupImages;
+    }
+    for (const auto &v : views) {
+      cmds.push_back(rect(v.x + 6.f, v.y + 6.f, v.w, v.h, argb(swap, 90, 0, 0, 0)));               // shadow
+      cmds.push_back(rect(v.x, v.y, v.w, v.h, argb(swap, 250, 236, 236, 242)));                      // window
+      cmds.push_back(rect(v.x, v.y, v.w, v.titleH, argb(swap, 255, 40, 60, 140)));                   // title bar
+      cmds.push_back(label(v.x + 0.3f * v.titleH, v.y + 0.18f * v.titleH, 0.62f * v.titleH, argb(swap, 255, 255, 255, 255), "Warning"));
+      cmds.push_back(rect(v.x + v.w - v.titleH, v.y, v.titleH, v.titleH, argb(swap, 255, 200, 40, 40)));  // X button
+      cmds.push_back(label(v.x + v.w - 0.68f * v.titleH, v.y + 0.1f * v.titleH, 0.72f * v.titleH, argb(swap, 255, 255, 255, 255), "X"));
+      const float bx = v.x + 8.f, by = v.y + v.titleH + 8.f, bw = v.w - 16.f, bh = v.h - v.titleH - 22.f;
+      if (v.image >= 0 && static_cast<size_t>(v.image) < images.size() && images[static_cast<size_t>(v.image)].w > 0) {
+        const PopupImage &im = images[static_cast<size_t>(v.image)];
+        const float scale = std::min(bw / im.w, bh / im.h);
+        pl::modmenu::DrawCommand img;
+        img.type = pl::modmenu::DrawCommandType::Image;
+        img.w = im.w * scale; img.h = im.h * scale;
+        img.x = bx + (bw - img.w) / 2.f; img.y = by + (bh - img.h) / 2.f;
+        img.color = 0xFFFFFFFFu;
+        img.imageId = im.id;
+        cmds.push_back(img);
+      } else {  // no picture yet: a plain placeholder
+        cmds.push_back(label(bx + 0.42f * bw, by + 0.02f * bh, 0.6f * bh, argb(swap, 255, 200, 40, 40), "!"));
+      }
+      const double left = 1.0 - std::min(1.0, v.ageMs / PopupField::kLifeMs);   // thin bar: time until it vanishes
+      cmds.push_back(rect(v.x, v.y + v.h - 8.f, static_cast<float>(v.w * left), 8.f, argb(swap, 255, 240, 160, 40)));
+    }
+  }
+
+  // Looks for resources/popup_0.pop ... popup_7.pop (made by the build from the pictures in popups/).
+  void loadPopupImages() {
+    std::thread([this] {
+      const std::string dir = moduleDir();
+      std::vector<PopupImage> found;
+      for (int i = 0; i < 8; ++i) {
+        std::string path;
+        for (const char *rel : {"/resources/", "/"}) {
+          const std::string p = dir + rel + "popup_" + std::to_string(i) + ".pop";
+          if (fileExists(p)) { path = p; break; }
+        }
+        if (path.empty()) break;
+        std::ifstream in(path, std::ios::binary);
+        char magic[4];
+        std::uint32_t head[2] = {};
+        in.read(magic, 4);
+        in.read(reinterpret_cast<char *>(head), sizeof head);
+        if (!in || std::memcmp(magic, "POP1", 4) != 0) break;
+        const int w = static_cast<int>(head[0]), h = static_cast<int>(head[1]);
+        if (w <= 0 || h <= 0 || w > 1024 || h > 1024) break;
+        std::vector<unsigned char> pixels(static_cast<size_t>(w) * h * 4);
+        in.read(reinterpret_cast<char *>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+        if (!in) break;
+        const std::string id = "rj_popup_" + std::to_string(i);
+        if (!pl::modmenu::registerImage(id, std::span<const unsigned char>(pixels), w, h)) break;
+        found.push_back({id, w, h});
+      }
+      {
+        std::lock_guard<std::mutex> lock(mPopupImageMutex);
+        mPopupImages = found;
+      }
+      mPopupImageCount = static_cast<int>(found.size());
+      getSelf().getLogger().info(found.empty() ? "Pop-ups: no pictures found, using the plain placeholder" : "Pop-up pictures loaded");
+    }).detach();
+  }
+
   void installSwapHook() {
     if (mGlTried.exchange(true)) return;
+    CrashGuard{mGuardDir}.arm("gl_hook");  // removed again as soon as the hook has really been called by the game
+    mGlHookArmed = true;
     void *target = glfx::findSymbol("eglSwapBuffers");
     if (!target) {
       glfx::gBroken = true;
@@ -1610,6 +1871,8 @@ private:
 
   void installKeyHook() {
     if (mKeyHookTried.exchange(true)) return;
+    const CrashGuard guard{mGuardDir};
+    guard.arm("key_hook");
     const char *name = "Java_com_mojang_minecraftpe_MainActivity_nativeKeyHandler";
     void *target = dlsym(RTLD_DEFAULT, name);
     if (!target) {
@@ -1623,6 +1886,7 @@ private:
     const int rc = pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(target), reinterpret_cast<pl::memory::FuncPtr>(&keyDetour),
                                     reinterpret_cast<pl::memory::FuncPtr *>(&gKeyOrig));
     mKeyHooked = rc == 0 && gKeyOrig != nullptr;
+    guard.disarm("key_hook");  // the hook is in place and the game is still alive
     getSelf().getLogger().info(mKeyHooked ? "Key swap hook installed" : "Key swap hook failed");
   }
 
@@ -1630,6 +1894,19 @@ private:
     if (id != kModuleId) return;
     if (key == kTestKey) {
       if (parseBool(value, false)) mTestNow = true;
+      return;
+    }
+    if (key == kResetKey) {
+      if (parseBool(value, false)) {
+        const CrashGuard guard{mGuardDir};
+        for (const char *n : {"gl_hook", "gl_fx", "key_hook", "key_fx"}) guard.reset(n);
+        {
+          std::lock_guard<std::mutex> lock(mSurveyMutex);
+          mSurveyMsg = "Safety reset done";
+          mSurveyPathsMsg = "Restart the game to use GL effects and key blocking again.";
+        }
+        mSurveyMsgUntil = nowMs() + 12000;
+      }
       return;
     }
     if (key == kSurveyKey) {
@@ -1648,6 +1925,7 @@ private:
     else if (key == kDarkKey) mDark = std::clamp(parseInt(value, mDark.load()), 10, 100);
     else if (key == kRedKey) mRed = std::clamp(parseInt(value, mRed.load()), 10, 100);
     else if (key == kPuppetKey) mPuppet = std::clamp(parseInt(value, mPuppet.load()), 10, 100);
+    else if (key == kFlipKey) mFlip = std::clamp(parseInt(value, mFlip.load()), 0, 100);
     else return;
     mDirtyAtMs = nowMs();
   }
@@ -1660,6 +1938,11 @@ private:
   void stopWorker() {
     if (!mRunning.exchange(false)) return;
     if (mWorker.joinable()) mWorker.join();
+    {
+      const CrashGuard guard{mGuardDir};  // a clean stop is not a crash
+      guard.disarm("gl_fx"); guard.disarm("key_fx");
+      mGlFxArmed = mKeyFxArmed = false;
+    }
     mScramble = false;  // never leave keys swapped / buttons blocked behind
     glfx::gMode = 0;    // and never leave a screen effect on
   }
@@ -1669,6 +1952,7 @@ private:
     std::mt19937 rng{std::random_device{}()};
     Phase phase = Phase::Idle;
     int chara = kFoxy;
+    bool flipRound = false;  // this DarkmanMint round also turns the screen upside-down
     int nextChara = 0;       // who appears next (picked early so the clip can be loaded in advance)
     Clip clip;               // clip being played (clip.frames == 0 -> placeholder flash)
     double scareMs = kScareMs;
@@ -1748,7 +2032,13 @@ private:
               cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 255, 255, 0, 255)));
             }
             if (scareSince >= scareMs) {
-              if (chara == kDarkman) chooseBlockedControls(rng);
+              if (chara == kDarkman) {
+                chooseBlockedControls(rng);
+                flipRound = std::uniform_int_distribution<int>(1, 100)(rng) <= mFlip.load();
+                const auto hud = pl::modmenu::getHudSurfaceSize();
+                mPopups.spawn(rng, hud.width > 0 ? hud.width : 1600.f, hud.height > 0 ? hud.height : 720.f,
+                              mPopupImageCount.load(), glfx::steadyMs());
+              }
               phase = Phase::Effect;
               phaseStart = clock::now();
             }
@@ -1774,15 +2064,16 @@ private:
               if (useGl) { glMode = 3; glAmt = pct; glFeed = static_cast<int>(92.0 * pct / 100.0); }
               else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, pct * 200 / 100, 255, 255, 255)));  // white glare only
             } else if (chara == kPuppet) {
-              // The Puppet: a blinding white-out that hits at once and eases off over the last second.
-              const int pct = static_cast<int>(mPuppet.load() * std::min(1.0, leftMs / kFadeMs));
-              if (useGl) { glMode = 5; glAmt = pct; }
-              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, pct * 230 / 100, 255, 255, 255)));
+              // The Puppet: black and white (a grey veil if the GL effects switch is off).
+              if (useGl) { glMode = 1; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
+              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 150, 128, 128, 128)));
             } else if (chara == kJudy) {
               // Judy: all colours inverted (needs the GL effects switch; without it only the timer shows).
               if (useGl) { glMode = 2; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
             } else if (chara == kDarkman) {
-              // DarkmanMint: no colour change; the blocked on-screen buttons are shaded so the player can see them.
+              // DarkmanMint: the blocked on-screen buttons are shaded so the player can see them,
+              // and sometimes the whole screen is upside-down for 10 seconds.
+              if (flipRound && sinceMs < kFlipMs && useGl) { glMode = 6; glAmt = 100; }
               const float w = pl::modmenu::getHudSurfaceSize().width > 0 ? pl::modmenu::getHudSurfaceSize().width : 1600.f;
               const float h = pl::modmenu::getHudSurfaceSize().height > 0 ? pl::modmenu::getHudSurfaceSize().height : 720.f;
               for (int zi = 0; zi < kZoneCount; ++zi) {
@@ -1817,6 +2108,21 @@ private:
 
       }
 
+      if (mActive && phase == Phase::Effect && chara == kDarkman) {
+        appendPopupCommands(cmds, static_cast<double>(glfx::steadyMs()), mSwapRB.load());
+      } else {
+        mPopups.clear();
+      }
+      {
+        const CrashGuard guard{mGuardDir};
+        if (mGlHookArmed && glfx::alive()) { guard.disarm("gl_hook"); mGlHookArmed = false; }  // the game called our hook: fine
+        const bool glBusy = glMode != 0;
+        if (glBusy && !mGlFxArmed) { guard.arm("gl_fx"); mGlFxArmed = true; }
+        else if (!glBusy && mGlFxArmed) { guard.disarm("gl_fx"); mGlFxArmed = false; }
+        const bool keysBusy = mActive && phase == Phase::Effect && chara == kDarkman && mKeyHooked;
+        if (keysBusy && !mKeyFxArmed) { guard.arm("key_fx"); mKeyFxArmed = true; }
+        else if (!keysBusy && mKeyFxArmed) { guard.disarm("key_fx"); mKeyFxArmed = false; }
+      }
       glfx::gAmount = std::clamp(glAmt, 0, 100);
       glfx::gFeedback = std::clamp(glFeed, 0, 100);
       glfx::gMode = (mActive && phase == Phase::Effect) ? glMode : 0;

@@ -35,6 +35,7 @@
 #include <fstream>
 #include <mutex>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -483,6 +484,7 @@ constexpr const char *kEffectKey = "effectTime";    // seconds the effect lasts
 constexpr const char *kSwapKey = "swapRB";          // use if red shows up as blue
 constexpr const char *kDarkKey = "darkness";        // Springtrap: how black the screen gets (%)
 constexpr const char *kRedKey = "redStrength";      // Foxy: how strong the red is (%)
+constexpr const char *kPuppetKey = "puppetGlare";   // The Puppet: how blinding the glare is (%)
 
 constexpr int kRandom = 0;
 constexpr int kFoxy = 1;
@@ -585,9 +587,9 @@ struct Zone { float cx, cy, r; const char *name; };
 constexpr int kZoneCount = 12;
 constexpr Zone kZones[kZoneCount] = {
     {0.720f, 0.669f, 0.158f, "Attack"}, {0.913f, 0.642f, 0.158f, "Jump"}, {0.866f, 0.915f, 0.089f, "Sneak"},
-    {0.3319f, 0.9486f, 0.040f, "1"}, {0.3694f, 0.9486f, 0.040f, "2"}, {0.4069f, 0.9486f, 0.040f, "3"},
-    {0.4444f, 0.9486f, 0.040f, "4"}, {0.4819f, 0.9486f, 0.040f, "5"}, {0.5194f, 0.9486f, 0.040f, "6"},
-    {0.5569f, 0.9486f, 0.040f, "7"}, {0.5944f, 0.9486f, 0.040f, "8"}, {0.6319f, 0.9486f, 0.040f, "9"}};
+    {0.3319f, 0.9486f, 0.046f, "1"}, {0.3694f, 0.9486f, 0.046f, "2"}, {0.4069f, 0.9486f, 0.046f, "3"},
+    {0.4444f, 0.9486f, 0.046f, "4"}, {0.4819f, 0.9486f, 0.046f, "5"}, {0.5194f, 0.9486f, 0.046f, "6"},
+    {0.5569f, 0.9486f, 0.046f, "7"}, {0.5944f, 0.9486f, 0.046f, "8"}, {0.6319f, 0.9486f, 0.046f, "9"}};
 
 // Keyboard keys that can be picked (Android key codes); Ctrl covers both the left and the right key.
 struct KeyGroup { const char *name; int a, b; };
@@ -924,7 +926,14 @@ void main() {
     r = acc * (1.0 + 1.6 * uAmount) + vec3(0.30 * uAmount);
   }
   else if (uMode == 4) r = vec3(0.30 + 0.70 * l, 0.12 * l, 0.08 * l);
-  float k = (uMode == 3) ? min(1.0, uAmount * 1.4) : uAmount;
+  else if (uMode == 5) {
+    // blinding flash: everything over-exposed, with a soft glow around the bright parts
+    vec3 glow = texture(uTex, vUv + vec2( 0.012,  0.012)).rgb + texture(uTex, vUv + vec2( 0.012, -0.012)).rgb
+              + texture(uTex, vUv + vec2(-0.012,  0.012)).rgb + texture(uTex, vUv + vec2(-0.012, -0.012)).rgb;
+    glow *= 0.25;
+    r = (c * 0.6 + glow * 0.8) * (1.0 + 2.4 * uAmount) + vec3(0.40 * uAmount);
+  }
+  float k = (uMode == 3 || uMode == 5) ? min(1.0, uAmount * 1.4) : uAmount;
   vec3 shown = mix(c, clamp(r, 0.0, 1.0), k);
   shown = mix(shown, texture(uHist, vUv).rgb, uFeed);  // keep part of the last frame: a trail while the picture moves
   oColor = vec4(shown, 1.0);
@@ -1159,7 +1168,7 @@ inline unsigned int swapDetour(void *dpy, void *surface) {
 // ------------------------------------------------------------ saved settings
 // Plain "key=value" lines in <mod config dir>/jumpscare_settings.txt.
 struct SavedSettings {
-  int character = kRandom, interval = 30, chance = 20, effect = 15, darkness = 80, redStrength = 85;
+  int character = kRandom, interval = 30, chance = 20, effect = 15, darkness = 80, redStrength = 85, puppet = 85;
   bool swapRB = false, keyHook = false, glfx = false;
 };
 
@@ -1189,6 +1198,7 @@ SavedSettings readSettings(const std::filesystem::path &path) {
     else if (key == kGlKey) s.glfx = parseBool(value, s.glfx);
     else if (key == kDarkKey) s.darkness = std::clamp(parseInt(value, s.darkness), 10, 100);
     else if (key == kRedKey) s.redStrength = std::clamp(parseInt(value, s.redStrength), 10, 100);
+    else if (key == kPuppetKey) s.puppet = std::clamp(parseInt(value, s.puppet), 10, 100);
   }
   return s;
 }
@@ -1207,11 +1217,17 @@ bool writeSettings(const std::filesystem::path &path, const SavedSettings &s) {
       << kKeyHookKey << '=' << (s.keyHook ? "true" : "false") << '\n'
       << kGlKey << '=' << (s.glfx ? "true" : "false") << '\n'
       << kDarkKey << '=' << s.darkness << '\n'
-      << kRedKey << '=' << s.redStrength << '\n';
+      << kRedKey << '=' << s.redStrength << '\n'
+      << kPuppetKey << '=' << s.puppet << '\n';
   return static_cast<bool>(out);
 }
 
 enum class Phase { Idle, Scare, Effect };
+
+// Milliseconds since `since`, or 0 when we are not waiting at all.
+template <class TimePoint> double sinceWaitMs(TimePoint now, TimePoint since, bool waiting) {
+  return waiting ? std::chrono::duration<double, std::milli>(now - since).count() : 0.0;
+}
 
 class JumpscareMod {
 public:
@@ -1246,6 +1262,8 @@ public:
                     std::to_string(mEffect.load()), "5", "120")
             .config(kDarkKey, "Springtrap blur & glare (%)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mDark.load()), "10", "100")
+            .config(kPuppetKey, "The Puppet glare (%)", pl::modmenu::ConfigType::SliderInt,
+                    std::to_string(mPuppet.load()), "10", "100")
             .config(kRedKey, "Foxy red strength (%)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mRed.load()), "10", "100")
             .config(kSwapKey, "Swap red/blue (if red looks blue)", pl::modmenu::ConfigType::Toggle,
@@ -1315,7 +1333,7 @@ public:
 private:
   std::atomic_bool mRunning{false};
   std::atomic_bool mReset{false};
-  std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15}, mDark{80}, mRed{85};
+  std::atomic_int mChar{kRandom}, mInterval{30}, mChance{20}, mEffect{15}, mDark{80}, mRed{85}, mPuppet{85};
   std::atomic_bool mSwapRB{false};
   std::atomic_bool mKeyHook{false};       // user allows the keyboard-swap hook
   std::atomic_bool mGl{false};            // user allows the GL screen effects
@@ -1330,6 +1348,7 @@ private:
   std::mutex mClipMutex;
   std::map<std::string, Clip> mClips;           // loaded clips by name
   std::map<std::string, bool> mClipLoading;     // names being loaded right now / already tried
+  std::set<std::string> mClipFailed;            // names whose file is missing or broken
   std::atomic_bool mInputHooked{false};
   std::mutex mSurveyMutex;
   std::string mSurveyMsg, mSurveyPathsMsg;  // shown on screen for a while after the survey
@@ -1352,14 +1371,14 @@ private:
   void loadSaved() {
     const SavedSettings s = readSettings(settingsPath());
     mChar = s.character; mInterval = s.interval; mChance = s.chance;
-    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength; mKeyHook = s.keyHook; mGl = s.glfx;
+    mEffect = s.effect; mSwapRB = s.swapRB; mDark = s.darkness; mRed = s.redStrength; mPuppet = s.puppet; mKeyHook = s.keyHook; mGl = s.glfx;
   }
 
   void flushSettings() {
     if (mDirtyAtMs.exchange(0) == 0) return;
     SavedSettings s;
     s.character = mChar; s.interval = mInterval; s.chance = mChance;
-    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.keyHook = mKeyHook; s.glfx = mGl;
+    s.effect = mEffect; s.swapRB = mSwapRB; s.darkness = mDark; s.redStrength = mRed; s.puppet = mPuppet; s.keyHook = mKeyHook; s.glfx = mGl;
     if (!writeSettings(settingsPath(), s))
       getSelf().getLogger().warn("Could not save settings");
   }
@@ -1457,9 +1476,18 @@ private:
         mClips[name] = std::move(clip);
         getSelf().getLogger().info("Clip loaded");
       } else {
+        mClipFailed.insert(name);
         getSelf().getLogger().warn("Clip not found or broken (resources/<name>.jsc)");
       }
     }).detach();
+  }
+
+  // True while a clip is still being loaded (not ready yet, and not known to be missing).
+  bool clipStillLoading(int chara) {
+    const std::string name = clipName(chara);
+    if (name.empty()) return false;
+    std::lock_guard<std::mutex> lock(mClipMutex);
+    return mClipLoading[name] && !mClips.count(name) && !mClipFailed.count(name);
   }
 
   bool getClip(int chara, Clip &out) {
@@ -1619,6 +1647,7 @@ private:
     else if (key == kGlKey) mGl = parseBool(value, mGl.load());
     else if (key == kDarkKey) mDark = std::clamp(parseInt(value, mDark.load()), 10, 100);
     else if (key == kRedKey) mRed = std::clamp(parseInt(value, mRed.load()), 10, 100);
+    else if (key == kPuppetKey) mPuppet = std::clamp(parseInt(value, mPuppet.load()), 10, 100);
     else return;
     mDirtyAtMs = nowMs();
   }
@@ -1645,9 +1674,12 @@ private:
     double scareMs = kScareMs;
     auto phaseStart = clock::now();
     bool drawing = false;
+    bool waitingForClip = false;
+    auto waitStart = clock::now();
 
     while (mRunning) {
       if (mReset.exchange(false)) {
+        waitingForClip = false;  // a fresh start never begins with a leftover "waiting"
         phase = Phase::Idle;
         phaseStart = clock::now();
         nextChara = 0;
@@ -1670,161 +1702,13 @@ private:
               preloadClip(nextChara);
             }
             const bool testNow = mTestNow.exchange(false);
-            bool trigger = testNow;
+            bool trigger = testNow || waitingForClip;
             if (!trigger && sinceMs >= mInterval.load() * 1000.0) {
               phaseStart = now;  // a failed roll also restarts the count
               trigger = std::uniform_int_distribution<int>(1, 100)(rng) <= mChance.load();
             }
-            if (trigger) {
-              chara = nextChara;
-              nextChara = 0;
-              clip = Clip{};
-              scareMs = kScareMs;
-              if (getClip(chara, clip) && clip.frames > 0) {
-                scareMs = 1000.0 * clip.frames / clip.fps;
-                if (!clip.audioPath.empty()) mAudio.start(clip.audioPath);  // returns once the sound is playing
-              }
-              phase = Phase::Scare;
-              phaseStart = clock::now();  // the picture starts together with the sound
-            }
-            break;
-          }
-
-          case Phase::Scare: {
-            const double scareSince = std::chrono::duration<double, std::milli>(clock::now() - phaseStart).count();
-            if (clip.frames > 0) {
-              const int frame = std::min(clip.frames - 1, static_cast<int>(scareSince * clip.fps / 1000.0));
-              const auto size = pl::modmenu::getHudSurfaceSize();
-              const float sw = size.width > 0 ? size.width : 1600.f, sh = size.height > 0 ? size.height : 720.f;
-              const float scale = std::max(sw / clip.w, sh / clip.h);  // fill the screen
-              const float dw = clip.w * scale, dh = clip.h * scale;
-              pl::modmenu::DrawCommand img;
-              img.type = pl::modmenu::DrawCommandType::Image;
-              img.x = (sw - dw) / 2.f; img.y = (sh - dh) / 2.f; img.w = dw; img.h = dh;
-              img.color = 0xFFFFFFFFu;
-              img.imageId = clip.ids[static_cast<size_t>(frame)];
-              cmds.push_back(img);
-            } else {
-              // No clip file for this character: magenta full-screen flash instead.
-              cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 255, 255, 0, 255)));
-            }
-            if (scareSince >= scareMs) {
-              if (chara == kDarkman) chooseBlockedControls(rng);
-              phase = Phase::Effect;
-              phaseStart = clock::now();
-            }
-            break;
-          }
-
-          case Phase::Effect: {
-            const double totalMs = mEffect.load() * 1000.0;
-            if (sinceMs >= totalMs) {
-              // Effect over: back to normal, and the chance count restarts from zero.
-              phase = Phase::Idle;
-              phaseStart = now;
-              break;
-            }
-            const double leftMs = totalMs - sinceMs;
-            const bool useGl = mGl.load() && glfx::alive();  // the real thing, if the hook is really running
-            if (chara == kSpringtrap) {
-              // Springtrap: the blur creeps in over the first 2.5 seconds (never faster), holds at full strength,
-              // then eases off over the last 1.5 seconds. While the camera turns, part of the last frame stays on screen.
-              const double ramp = std::min(1.0, sinceMs / kBlurRampMs);
-              const double ease = leftMs >= 1.5 * kFadeMs ? 1.0 : leftMs / (1.5 * kFadeMs);
-              const int pct = static_cast<int>(mDark.load() * ramp * ease);
-              if (useGl) { glMode = 3; glAmt = pct; glFeed = static_cast<int>(92.0 * pct / 100.0); }
-              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, pct * 200 / 100, 255, 255, 255)));  // white glare only
-            } else if (chara == kPuppet) {
-              // The Puppet: washed-out grey veil for now (a true black-and-white screen needs the GL step).
-              if (useGl) { glMode = 1; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
-              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, 150, 128, 128, 128)));
-            } else if (chara == kJudy) {
-              // Judy: all colours inverted (needs the GL effects switch; without it only the timer shows).
-              if (useGl) { glMode = 2; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
-            } else if (chara == kDarkman) {
-              // DarkmanMint: no colour change; the blocked on-screen buttons are shaded so the player can see them.
-              const float w = pl::modmenu::getHudSurfaceSize().width > 0 ? pl::modmenu::getHudSurfaceSize().width : 1600.f;
-              const float h = pl::modmenu::getHudSurfaceSize().height > 0 ? pl::modmenu::getHudSurfaceSize().height : 720.f;
-              for (int zi = 0; zi < kZoneCount; ++zi) {
-                if (!mZoneOn[zi]) continue;
-                const Zone &z = kZones[zi];
-                const float r = z.r * h;
-                cmds.push_back(rect(z.cx * w - r, z.cy * h - r, 2.f * r, 2.f * r, argb(swap, 130, 0, 0, 0)));
-              }
-              std::string blockedText;
-              {
-                std::lock_guard<std::mutex> lock(mBlockMutex);
-                blockedText = mBlockedText;
-              }
-              if (!blockedText.empty()) cmds.push_back(label(20.f, 78.f, 22.f, argb(swap, 255, 255, 200, 120), blockedText));
-            } else {
-              // Foxy: red light pulsing 1.5 times per second, fading out in the last second.
-              const double pulse = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979 * 1.5 * sinceMs / 1000.0));
-              double strength = (255.0 * mRed.load() / 100.0) * (0.6 + 0.4 * pulse);
-              if (leftMs < kFadeMs) strength *= leftMs / kFadeMs;
-              if (useGl) { glMode = 4; glAmt = static_cast<int>(strength * 100.0 / 255.0); }
-              else cmds.push_back(rect(0.f, 0.f, 10000.f, 10000.f, argb(swap, static_cast<int>(strength), 255, 0, 0)));
-            }
-            // Time-left bar (text countdown comes in a later step).
-            const float frac = static_cast<float>(leftMs / totalMs);
-            cmds.push_back(rect(20.f, 20.f, 600.f, 14.f, argb(swap, 120, 0, 0, 0)));
-            cmds.push_back(rect(20.f, 20.f, 600.f * frac, 14.f, argb(swap, 255, 255, 255, 255)));
-            cmds.push_back(label(20.f, 42.f, 30.f, argb(swap, 255, 255, 255, 255),
-                                 std::string(displayName(chara)) + mmss(leftMs)));
-            break;
-          }
-        }
-
-      }
-
-      glfx::gAmount = std::clamp(glAmt, 0, 100);
-      glfx::gFeedback = std::clamp(glFeed, 0, 100);
-      glfx::gMode = (mActive && phase == Phase::Effect) ? glMode : 0;
-
-      {
-        const bool scramble = mActive && phase == Phase::Effect && chara == kDarkman;
-        mScramble = scramble;
-        if (scramble && mKeyHook && !mKeyHookTried) installKeyHook();
-      }
-
-      if (nowMs() < mSurveyMsgUntil.load()) {
-        std::string msg, where;
-        {
-          std::lock_guard<std::mutex> lock(mSurveyMutex);
-          msg = mSurveyMsg;
-          where = mSurveyPathsMsg;
-        }
-        cmds.push_back(rect(20.f, 80.f, 1500.f, 100.f, argb(false, 200, 0, 0, 0)));
-        cmds.push_back(label(30.f, 88.f, 26.f, argb(false, 255, 255, 255, 255), msg));
-        // The path can be long, so it is split over two lines.
-        const size_t cut = std::min<size_t>(where.size(), 95);
-        cmds.push_back(label(30.f, 120.f, 18.f, argb(false, 255, 200, 255, 200), where.substr(0, cut)));
-        if (where.size() > cut) cmds.push_back(label(30.f, 145.f, 18.f, argb(false, 255, 200, 255, 200), where.substr(cut)));
-      }
-
-      if (!cmds.empty()) {
-        pl::modmenu::submitDrawCommands(kModuleId, cmds);
-        drawing = true;
-      } else if (drawing) {
-        clearOverlay();
-        drawing = false;
-      }
-      saveIfIdle();
-      std::this_thread::sleep_for(std::chrono::milliseconds(phase == Phase::Scare ? 12 : 33));
-    }
-  }
-};
-
-std::uint64_t keyDetour(void *env, void *thiz, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d) {
-  if (JumpscareMod::instance().filterKey(a, b, c)) return 0;  // blocked key: the game is not told
-  return gKeyOrig ? gKeyOrig(env, thiz, a, b, c, d) : 0;
-}
-
-} // namespace
-
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
-  gVm = vm;
-  return JNI_VERSION_1_6;
-}
-
-PL_REGISTER_MOD(JumpscareMod, JumpscareMod::instance())
+            if (trigger && clipStillLoading(nextChara) && sinceWaitMs(clock::now(), waitStart, waitingForClip) < 5000.0) {
+              // The clip is still loading: wait for it (up to 5 s) instead of showing a placeholder.
+              if (!waitingForClip) { waitingForClip = true; waitStart = clock::now(); }
+              trigger = false;
+            

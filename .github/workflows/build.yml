@@ -48,6 +48,16 @@ jobs:
             python3 tools/make_jsc.py "$f" "build_resources/$name.jsc" 360 24 --mp3 "build_resources/$name.mp3"
           done
           ls -la build_resources
+      - name: Convert pop-up pictures (for DarkmanMint)
+        run: |
+          mkdir -p popups_in build_resources
+          # Pictures can be loose files in popups/ or inside a zip (popups.zip in the repo root, or in popups/).
+          for z in popups.zip popups/*.zip; do
+            if [ -f "$z" ]; then unzip -o -j -q "$z" -d popups_in || true; fi
+          done
+          cp -f popups/* popups_in/ 2>/dev/null || true
+          python3 tools/make_popups.py popups_in build_resources
+          ls -la build_resources
       - name: Package .levipack
         run: |
           mkdir -p dist/RandomJumpscare/config dist/RandomJumpscare/resources

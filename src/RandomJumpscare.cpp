@@ -555,6 +555,12 @@ std::string mmss(double ms) {
   return std::to_string(total / 60) + ":" + (total % 60 < 10 ? "0" : "") + std::to_string(total % 60);
 }
 
+// Keys that only a real keyboard has (the phone's own Back / Volume / Home keys do not count).
+inline bool isTypingKey(int k) {
+  return (k >= 7 && k <= 16) || (k >= 29 && k <= 54) || k == 59 || k == 60 || k == 61 || k == 62 || k == 66 ||
+         k == 67 || k == 111 || k == 113 || k == 114;
+}
+
 // BEGIN keyfilter
 // Decides, for every key the game receives, whether it is swallowed. The game's key function gets
 // (keyCode, action) where action 0 = pressed and 1 = released (confirmed from a real survey log).
@@ -580,19 +586,6 @@ struct KeyFilter {
   }
 };
 // END keyfilter
-
-// On-screen buttons that get blocked for touch players (fractions of the screen, measured on a
-// 1600x720 phone with the default layout): attack, jump, sneak.
-// The buttons are squares, so each zone is a square too: centre as fraction of width/height,
-// half-side as fraction of height (button size plus a small margin so the corners are covered).
-struct Zone { float cx, cy, r; const char *name; };
-// 0 = attack, 1 = jump, 2 = sneak, 3..11 = hotbar slots 1..9 (hotbar measured on the same 1600x720 phone).
-constexpr int kZoneCount = 12;
-constexpr Zone kZones[kZoneCount] = {
-    {0.720f, 0.669f, 0.158f, "Attack"}, {0.913f, 0.642f, 0.158f, "Jump"}, {0.866f, 0.915f, 0.089f, "Sneak"},
-    {0.3319f, 0.9486f, 0.046f, "1"}, {0.3694f, 0.9486f, 0.046f, "2"}, {0.4069f, 0.9486f, 0.046f, "3"},
-    {0.4444f, 0.9486f, 0.046f, "4"}, {0.4819f, 0.9486f, 0.046f, "5"}, {0.5194f, 0.9486f, 0.046f, "6"},
-    {0.5569f, 0.9486f, 0.046f, "7"}, {0.5944f, 0.9486f, 0.046f, "8"}, {0.6319f, 0.9486f, 0.046f, "9"}};
 
 // Keyboard keys that can be picked (Android key codes); Ctrl covers both the left and the right key.
 struct KeyGroup { const char *name; int a, b; };
@@ -1192,11 +1185,13 @@ public:
     mItems.clear();
   }
 
-  void spawn(std::mt19937 &rng, float screenW, float screenH, int imageCount, double nowMs) {
+  // count <= 0: the usual 3 or 4. A bigger count (touch players) also appears faster.
+  void spawn(std::mt19937 &rng, float screenW, float screenH, int imageCount, double nowMs, int count = 0) {
     std::lock_guard<std::mutex> lock(mMutex);
     mItems.clear();
-    const int count = 3 + static_cast<int>(rng() % 2);
-    for (int i = 0; i < count; ++i) {
+    const int n = count > 0 ? count : 3 + static_cast<int>(rng() % 2);
+    const double stagger = n > 4 ? 350.0 : kStaggerMs;
+    for (int i = 0; i < n; ++i) {
       Item it;
       it.h = 0.32f * screenH;
       it.w = 1.4f * it.h;
@@ -1208,7 +1203,7 @@ public:
       it.vy = speed * std::sin(angle);
       if (std::fabs(it.vx) < 70.f) it.vx = it.vx < 0 ? -70.f : 70.f;
       if (std::fabs(it.vy) < 70.f) it.vy = it.vy < 0 ? -70.f : 70.f;
-      it.spawnMs = nowMs + i * kStaggerMs;
+      it.spawnMs = nowMs + i * stagger;
       it.image = imageCount > 0 ? static_cast<int>(rng() % static_cast<unsigned>(imageCount)) : -1;
       it.screenW = screenW;
       it.screenH = screenH;
@@ -1431,7 +1426,7 @@ public:
     const bool ok =
         pl::modmenu::ModuleBuilder(kModuleId, "Random Jumpscare")
             .modId(getSelf().getId())
-            .description("Random jumpscares with annoying effects. Turn this module on to start.")
+            .description("WARNING: sudden loud jumpscares, flashing lights and screen effects. Turn this module on to start.")
             .defaultEnabled(false)
             .onToggle(onModuleToggle)
             .config(kCharKey, "Character", pl::modmenu::ConfigType::Radio,
@@ -1462,6 +1457,7 @@ public:
       getSelf().getLogger().warn("Could not register countdown font");
     if (!mInputHooked.exchange(true)) {
       pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
+        if (isTypingKey(e.keyCode)) instance().mSawKeyboard = true;
         instance().logInput("KEY code=" + std::to_string(e.keyCode) + (e.isKeyDown ? " down" : " up"));
         return false;  // survey only watches, never consumes
       });
@@ -1472,6 +1468,7 @@ public:
         return instance().shouldBlockTouch(e);  // true = the game never sees this touch
       });
       pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
+        instance().mSawMouse = true;
         instance().logInput("MOUSE button=" + std::to_string(e.button) + (e.isDown ? " down" : " up"));
         return instance().mScramble.load() && instance().mMouseBlock.load();  // clicks are blocked when "Attack" was picked
       });
@@ -1508,8 +1505,8 @@ public:
   std::mutex mPopupImageMutex;
   std::vector<PopupImage> mPopupImages;        // pictures found in resources/popup_N.pop
   std::atomic_int mPopupImageCount{0};
-  std::atomic_bool mZoneOn[kZoneCount] = {};   // which on-screen zones are blocked this round
   std::atomic_bool mMouseBlock{false};         // mouse clicks blocked this round
+  std::atomic_bool mSawKeyboard{false}, mSawMouse{false};   // a keyboard / mouse is really in use (not only the touch screen)
   std::mutex mBlockMutex;
   std::string mBlockedText;                    // e.g. "Keys: W, Ctrl | Buttons: Jump, Hotbar 2/5/8"
 private:
@@ -1699,18 +1696,7 @@ public:
       mBlocked[id] = true;  // the rest of this press (moves, release) belongs to the pop-up too
       return true;
     }
-    if (down) {
-      const auto size = pl::modmenu::getHudSurfaceSize();
-      const float w = size.width > 0 ? size.width : 1600.f, h = size.height > 0 ? size.height : 720.f;
-      for (int zi = 0; zi < kZoneCount; ++zi) {
-        if (!mZoneOn[zi]) continue;
-        const Zone &z = kZones[zi];
-        const float dx = e.x - z.cx * w, dy = e.y - z.cy * h, r = z.r * h;
-        if (std::fabs(dx) <= r && std::fabs(dy) <= r) {
-          mBlocked[id] = true;
-          return true;
-        }
-      }
+    if (down) {  // nothing else on the touch screen is ever blocked
       mBlocked[id] = false;
       return false;
     }
@@ -1731,13 +1717,11 @@ public:
   }
 
 private:
-  // DarkmanMint: pick what is blocked this round. 1-2 keyboard keys, 1-2 on-screen things (attack, jump,
-  // sneak, or three random hotbar slots); mouse clicks are blocked when Attack was picked.
-  void chooseBlockedControls(std::mt19937 &rng) {
+  // DarkmanMint: pick what is blocked this round. 1-2 keyboard keys, and mouse clicks half of the time.
+  // (Touch-screen buttons are never blocked; touch players get more pop-ups instead.)
+  void chooseBlockedControls(std::mt19937 &rng, bool keyboardOrMouse) {
     mKeys.clearBlocked();
-    for (auto &z : mZoneOn) z = false;
-    std::string keys, buttons;
-
+    std::string keys;
     std::vector<int> order(std::size(kKeyGroups));
     for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
     std::shuffle(order.begin(), order.end(), rng);
@@ -1748,33 +1732,9 @@ private:
       if (k.b) mKeys.setBlocked(k.b);
       keys += (keys.empty() ? "" : ", ") + std::string(k.name);
     }
-
-    std::vector<int> cats = {0, 1, 2, 3};  // attack, jump, sneak, hotbar
-    std::shuffle(cats.begin(), cats.end(), rng);
-    const int catCount = 1 + static_cast<int>(rng() % 2);
-    bool attack = false;
-    for (int i = 0; i < catCount; ++i) {
-      const int c = cats[static_cast<size_t>(i)];
-      if (c < 3) {
-        mZoneOn[c] = true;
-        attack = attack || c == 0;
-        buttons += (buttons.empty() ? "" : ", ") + std::string(kZones[c].name);
-      } else {
-        std::vector<int> slots = {3, 4, 5, 6, 7, 8, 9, 10, 11};
-        std::shuffle(slots.begin(), slots.end(), rng);
-        slots.resize(3);
-        std::sort(slots.begin(), slots.end());
-        std::string list;
-        for (int sidx : slots) {
-          mZoneOn[sidx] = true;
-          list += (list.empty() ? "" : "/") + std::string(kZones[sidx].name);
-        }
-        buttons += (buttons.empty() ? "" : ", ") + std::string("Hotbar ") + list;
-      }
-    }
-    mMouseBlock = attack;
+    mMouseBlock = (rng() % 2) == 0;
     std::lock_guard<std::mutex> lock(mBlockMutex);
-    mBlockedText = "Blocked - keys: " + keys + " | buttons: " + buttons;
+    mBlockedText = keyboardOrMouse ? "Blocked - keys: " + keys + (mMouseBlock ? " | mouse clicks" : "") : std::string();
   }
 
   // Draws the pop-ups that are on screen right now (on top of everything else).
@@ -2033,11 +1993,13 @@ private:
             }
             if (scareSince >= scareMs) {
               if (chara == kDarkman) {
-                chooseBlockedControls(rng);
+                const bool keyboardOrMouse = mSawKeyboard.load() || mSawMouse.load();
+                chooseBlockedControls(rng, keyboardOrMouse);
                 flipRound = std::uniform_int_distribution<int>(1, 100)(rng) <= mFlip.load();
                 const auto hud = pl::modmenu::getHudSurfaceSize();
                 mPopups.spawn(rng, hud.width > 0 ? hud.width : 1600.f, hud.height > 0 ? hud.height : 720.f,
-                              mPopupImageCount.load(), glfx::steadyMs());
+                              mPopupImageCount.load(), glfx::steadyMs(),
+                              keyboardOrMouse ? 0 : 6 + static_cast<int>(rng() % 3));  // touch only: 6-8 pop-ups instead of 3-4
               }
               phase = Phase::Effect;
               phaseStart = clock::now();
@@ -2071,17 +2033,9 @@ private:
               // Judy: all colours inverted (needs the GL effects switch; without it only the timer shows).
               if (useGl) { glMode = 2; glAmt = static_cast<int>(100.0 * std::min(1.0, leftMs / 500.0)); }
             } else if (chara == kDarkman) {
-              // DarkmanMint: the blocked on-screen buttons are shaded so the player can see them,
-              // and sometimes the whole screen is upside-down for 10 seconds.
+              // DarkmanMint: keyboard / mouse players get blocked keys (the list is shown); touch players get more
+              // pop-ups instead. Sometimes the whole screen is upside-down for 10 seconds.
               if (flipRound && sinceMs < kFlipMs && useGl) { glMode = 6; glAmt = 100; }
-              const float w = pl::modmenu::getHudSurfaceSize().width > 0 ? pl::modmenu::getHudSurfaceSize().width : 1600.f;
-              const float h = pl::modmenu::getHudSurfaceSize().height > 0 ? pl::modmenu::getHudSurfaceSize().height : 720.f;
-              for (int zi = 0; zi < kZoneCount; ++zi) {
-                if (!mZoneOn[zi]) continue;
-                const Zone &z = kZones[zi];
-                const float r = z.r * h;
-                cmds.push_back(rect(z.cx * w - r, z.cy * h - r, 2.f * r, 2.f * r, argb(swap, 130, 0, 0, 0)));
-              }
               std::string blockedText;
               {
                 std::lock_guard<std::mutex> lock(mBlockMutex);

@@ -21,8 +21,8 @@ print("pop-up pictures found:", files or "none")
 os.makedirs(out, exist_ok=True)
 index = 0
 for name in files:
-    if index >= MAX_FILES and os.path.splitext(name)[0].lower() != "apple":
-        continue
+    if index >= MAX_FILES:
+        break
     path = os.path.join(src, name)
     probe = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                  "-of", "csv=p=0:s=x", path]).stdout.decode().strip()
@@ -38,10 +38,7 @@ for name in files:
     if len(r.stdout) < tw * th * 4:
         print("  skipped (conversion failed):", name, r.stderr.decode()[-200:])
         continue
-    is_apple = os.path.splitext(name)[0].lower() == "apple"   # the picture for the Bad Apple apple window
-    target = "apple.pop" if is_apple else "popup_%d.pop" % index
-    with open(os.path.join(out, target), "wb") as f:
+    with open(os.path.join(out, "popup_%d.pop" % index), "wb") as f:
         f.write(b"POP1" + struct.pack("<II", tw, th) + r.stdout[:tw * th * 4])
-    print("  %s <- %s  (%dx%d)" % (target, name, tw, th))
-    if not is_apple:
-        index += 1
+    print("  popup_%d.pop <- %s  (%dx%d)" % (index, name, tw, th))
+    index += 1

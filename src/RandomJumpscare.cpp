@@ -1255,7 +1255,7 @@ struct PopupView {
   float titleH;           // height of the titlebar (the X button is a titleH x titleH square at its right end)
   int image;              // index of the picture to show, or -1 for the plain placeholder
   double ageMs;           // how long this pop-up has been on screen
-  int kind;               // 0 = usual pop-up, 1 = Bad Apple video window, 2 = Apple window (black and white styles)
+  int kind;               // 0 = usual pop-up, 1 = Bad Apple video window (black and white style)
   bool closable;          // has an X that works
 };
 
@@ -1295,39 +1295,31 @@ public:
     }
   }
 
-  // Bad Apple!!: two black-and-white windows that drift slowly for the whole song. The video window cannot be
-  // closed; the Apple window can (its X works). `durationMs` = length of the song.
-  void spawnBadApple(std::mt19937 &rng, float screenW, float screenH, double nowMs, double durationMs, int appleImage) {
+  // Bad Apple!!: one black-and-white window that plays the movie and drifts slowly for the whole song.
+  // It cannot be closed. `durationMs` = length of the song.
+  void spawnBadApple(std::mt19937 &rng, float screenW, float screenH, double nowMs, double durationMs) {
     std::lock_guard<std::mutex> lock(mMutex);
     mItems.clear();
-    for (int kind = 1; kind <= 2; ++kind) {
-      Item it;
-      it.kind = kind;
-      it.titleH = 0.07f * screenH;
-      if (kind == 1) {
-        const float bodyH = 0.44f * screenH;
-        it.w = bodyH * 4.f / 3.f + 16.f;
-        it.h = it.titleH + bodyH + 16.f;
-        it.closable = false;
-      } else {
-        it.h = 0.30f * screenH;
-        it.w = it.h;
-        it.image = appleImage;
-      }
-      it.screenW = screenW;
-      it.screenH = screenH;
-      it.x0 = std::uniform_real_distribution<float>(0.f, std::max(1.f, screenW - it.w))(rng);
-      it.y0 = std::uniform_real_distribution<float>(0.f, std::max(1.f, screenH - it.h))(rng);
-      const float speed = std::uniform_real_distribution<float>(kind == 1 ? 30.f : 45.f, kind == 1 ? 50.f : 70.f)(rng);
-      const float angle = std::uniform_real_distribution<float>(0.f, 6.2831853f)(rng);
-      it.vx = speed * std::cos(angle);
-      it.vy = speed * std::sin(angle);
-      if (std::fabs(it.vx) < 20.f) it.vx = it.vx < 0 ? -20.f : 20.f;
-      if (std::fabs(it.vy) < 20.f) it.vy = it.vy < 0 ? -20.f : 20.f;
-      it.spawnMs = nowMs;
-      it.lifeMs = durationMs;
-      mItems.push_back(it);
-    }
+    Item it;
+    it.kind = 1;
+    it.titleH = 0.07f * screenH;
+    const float bodyH = 0.44f * screenH;
+    it.w = bodyH * 4.f / 3.f + 16.f;
+    it.h = it.titleH + bodyH + 16.f;
+    it.closable = false;
+    it.screenW = screenW;
+    it.screenH = screenH;
+    it.x0 = std::uniform_real_distribution<float>(0.f, std::max(1.f, screenW - it.w))(rng);
+    it.y0 = std::uniform_real_distribution<float>(0.f, std::max(1.f, screenH - it.h))(rng);
+    const float speed = std::uniform_real_distribution<float>(30.f, 50.f)(rng);
+    const float angle = std::uniform_real_distribution<float>(0.f, 6.2831853f)(rng);
+    it.vx = speed * std::cos(angle);
+    it.vy = speed * std::sin(angle);
+    if (std::fabs(it.vx) < 20.f) it.vx = it.vx < 0 ? -20.f : 20.f;
+    if (std::fabs(it.vy) < 20.f) it.vy = it.vy < 0 ? -20.f : 20.f;
+    it.spawnMs = nowMs;
+    it.lifeMs = durationMs;
+    mItems.push_back(it);
   }
 
   // Pop-ups that are on screen right now.
@@ -1408,7 +1400,7 @@ private:
 
 // BEGIN bap
 // ------------------------------------------------------------ the Bad Apple!! movie (black / white, 1 bit per pixel)
-// File made by tools/make_badapple.py: "BAP2", u16 w, u16 h, u16 fps, u16 levels (2), u32 frames, then the frames
+// File made by tools/make_bad_apple.py: "BAP2", u16 w, u16 h, u16 fps, u16 levels (2), u32 frames, then the frames
 // (ceil(w*h/8) bytes each, row by row, most significant bit first, 1 = white).
 struct BapMovie {
   int w = 0, h = 0, fps = 30, frames = 0;
@@ -1480,48 +1472,6 @@ struct BapMovie {
   }
 };
 // END bap
-
-// BEGIN apple
-// ------------------------------------------------------------ the apple picture
-// A simple black-and-white apple (white with a black outline, a black stem and leaf) on a transparent background.
-// Used for the Bad Apple apple window unless the player's repo has its own apple.png.
-inline std::vector<unsigned char> makeApplePixels(int n) {
-  std::vector<unsigned char> px(static_cast<size_t>(n) * static_cast<size_t>(n) * 4, 0);
-  auto sample = [](float u, float v, float &gray, float &alpha) {
-    auto dist = [](float x, float y, float cx, float cy) { return std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy)); };
-    float sdf = std::min({dist(u, v, 0.40f, 0.58f) - 0.30f, dist(u, v, 0.60f, 0.58f) - 0.30f, dist(u, v, 0.50f, 0.70f) - 0.26f});
-    sdf = std::max(sdf, -(dist(u, v, 0.50f, 0.28f) - 0.09f));  // the little dip at the top
-    // leaf: a tilted ellipse
-    const float lx = (u - 0.64f) * std::cos(0.5f) + (v - 0.20f) * std::sin(0.5f);
-    const float ly = -(u - 0.64f) * std::sin(0.5f) + (v - 0.20f) * std::cos(0.5f);
-    const bool leaf = (lx * lx) / (0.13f * 0.13f) + (ly * ly) / (0.05f * 0.05f) <= 1.f;
-    const bool stem = u > 0.475f && u < 0.52f && v > 0.14f && v < 0.36f;
-    alpha = 0.f; gray = 255.f;
-    if (leaf || stem) { alpha = 1.f; gray = 0.f; return; }
-    if (sdf <= 0.f) {
-      alpha = 1.f;
-      if (sdf > -0.035f) gray = 0.f;                                   // outline
-      else if (dist(u, v, 0.34f, 0.50f) < 0.07f) gray = 215.f;         // soft shine
-    }
-  };
-  for (int y = 0; y < n; ++y)
-    for (int x = 0; x < n; ++x) {
-      float g = 0.f, a = 0.f;
-      for (int sy = 0; sy < 3; ++sy)
-        for (int sx = 0; sx < 3; ++sx) {
-          float gg, aa;
-          sample((x + (sx + 0.5f) / 3.f) / n, (y + (sy + 0.5f) / 3.f) / n, gg, aa);
-          g += gg * aa; a += aa;
-        }
-      unsigned char *p = &px[(static_cast<size_t>(y) * n + x) * 4];
-      const float cover = a / 9.f;
-      const unsigned char v = static_cast<unsigned char>(a > 0.f ? g / a + 0.5f : 0.f);
-      p[0] = p[1] = p[2] = v;
-      p[3] = static_cast<unsigned char>(cover * 255.f + 0.5f);
-    }
-  return px;
-}
-// END apple
 
 // BEGIN guard
 // ------------------------------------------------------------ crash guard
@@ -1743,7 +1693,6 @@ public:
   BapMovie mBap;                               // the Bad Apple!! movie (read-only once mBapReady is true)
   std::atomic_bool mBapReady{false};
   std::string mBapAudio;                       // path of bad_apple.mp3 ("" = no sound)
-  std::atomic_int mAppleImage{-1};             // index of the apple picture in mPopupImages
   struct PopupImage { std::string id; int w = 0, h = 0; };
   std::mutex mPopupImageMutex;
   std::vector<PopupImage> mPopupImages;        // pictures found in resources/popup_N.pop
@@ -1991,7 +1940,7 @@ private:
   void startBadApple(std::mt19937 &rng) {
     const auto hud = pl::modmenu::getHudSurfaceSize();
     mPopups.spawnBadApple(rng, hud.width > 0 ? hud.width : 1600.f, hud.height > 0 ? hud.height : 720.f,
-                          glfx::steadyMs(), mBap.durationMs(), mAppleImage.load());
+                          glfx::steadyMs(), mBap.durationMs());
     if (!mBapAudio.empty()) mAudio.start(mBapAudio);
   }
 
@@ -2024,7 +1973,7 @@ private:
       images = mPopupImages;
     }
     for (const auto &v : views) {
-      if (v.kind == 1 || v.kind == 2) { appendBwPopup(cmds, v, images, movie, movieFrame, swap); continue; }
+      if (v.kind == 1) { appendBwPopup(cmds, v, images, movie, movieFrame, swap); continue; }
       cmds.push_back(rect(v.x + 6.f, v.y + 6.f, v.w, v.h, argb(swap, 90, 0, 0, 0)));               // shadow
       cmds.push_back(rect(v.x, v.y, v.w, v.h, argb(swap, 250, 236, 236, 242)));                      // window
       cmds.push_back(rect(v.x, v.y, v.w, v.titleH, argb(swap, 255, 40, 60, 140)));                   // title bar
@@ -2050,38 +1999,21 @@ private:
     }
   }
 
-  // The Bad Apple look: white window, black frame and title bar. Kind 1 plays the movie (no way to close it),
-  // kind 2 shows the apple (has an X).
-  void appendBwPopup(std::vector<pl::modmenu::DrawCommand> &cmds, const PopupView &v, const std::vector<PopupImage> &images,
+  // The Bad Apple look: white window, black frame and title bar, the movie inside. It has no X: it cannot be closed.
+  void appendBwPopup(std::vector<pl::modmenu::DrawCommand> &cmds, const PopupView &v, const std::vector<PopupImage> &,
                      const BapMovie *movie, int movieFrame, bool swap) {
     const uint32_t black = argb(swap, 255, 0, 0, 0), white = argb(swap, 255, 255, 255, 255);
     cmds.push_back(rect(v.x - 3.f, v.y - 3.f, v.w + 6.f, v.h + 6.f, black));                        // frame
     cmds.push_back(rect(v.x, v.y, v.w, v.h, white));                                                // window
     cmds.push_back(rect(v.x, v.y, v.w, v.titleH, black));                                           // title bar
-    cmds.push_back(label(v.x + 0.3f * v.titleH, v.y + 0.12f * v.titleH, 0.7f * v.titleH, white, v.kind == 1 ? "Bad Apple!!" : "Apple"));
-    if (v.closable) {
-      cmds.push_back(rect(v.x + v.w - v.titleH + 2.f, v.y + 2.f, v.titleH - 4.f, v.titleH - 4.f, white));   // X button
-      cmds.push_back(label(v.x + v.w - 0.72f * v.titleH, v.y + 0.06f * v.titleH, 0.78f * v.titleH, black, "X"));
-    }
+    cmds.push_back(label(v.x + 0.3f * v.titleH, v.y + 0.12f * v.titleH, 0.7f * v.titleH, white, "Bad Apple!!"));
     const float bx = v.x + 8.f, by = v.y + v.titleH + 8.f, bw = v.w - 16.f, bh = v.h - v.titleH - 16.f;
-    if (v.kind == 1) {
-      cmds.push_back(rect(bx, by, bw, bh, black));                                                  // the dark of the movie
-      if (movie && movie->loaded()) {
-        const float sx = bw / static_cast<float>(movie->w), sy = bh / static_cast<float>(movie->h);
-        movie->whiteRects(movieFrame, [&](int x0, int y0, int x1, int y1) {
-          cmds.push_back(rect(bx + x0 * sx, by + y0 * sy, (x1 - x0) * sx + 0.6f, (y1 - y0) * sy + 0.6f, white));
-        });
-      }
-    } else if (v.image >= 0 && static_cast<size_t>(v.image) < images.size() && images[static_cast<size_t>(v.image)].w > 0) {
-      const PopupImage &im = images[static_cast<size_t>(v.image)];
-      const float scale = std::min(bw / im.w, bh / im.h);
-      pl::modmenu::DrawCommand img;
-      img.type = pl::modmenu::DrawCommandType::Image;
-      img.w = im.w * scale; img.h = im.h * scale;
-      img.x = bx + (bw - img.w) / 2.f; img.y = by + (bh - img.h) / 2.f;
-      img.color = 0xFFFFFFFFu;
-      img.imageId = im.id;
-      cmds.push_back(img);
+    cmds.push_back(rect(bx, by, bw, bh, black));                                                    // the dark of the movie
+    if (movie && movie->loaded()) {
+      const float sx = bw / static_cast<float>(movie->w), sy = bh / static_cast<float>(movie->h);
+      movie->whiteRects(movieFrame, [&](int x0, int y0, int x1, int y1) {
+        cmds.push_back(rect(bx + x0 * sx, by + y0 * sy, (x1 - x0) * sx + 0.6f, (y1 - y0) * sy + 0.6f, white));
+      });
     }
   }
 
@@ -2113,31 +2045,6 @@ private:
         found.push_back({id, w, h});
       }
       const int normalCount = static_cast<int>(found.size());   // DarkmanMint only picks from these
-      {
-        // The apple for the Bad Apple window: apple.pop (from an apple.png in the repo), or the built-in drawing.
-        std::vector<unsigned char> apple;
-        int aw = 0, ah = 0;
-        for (const char *rel : {"/resources/", "/"}) {
-          const std::string ap = dir + rel + "apple.pop";
-          if (!fileExists(ap)) continue;
-          std::ifstream in(ap, std::ios::binary);
-          char magic[4];
-          std::uint32_t head[2] = {};
-          in.read(magic, 4);
-          in.read(reinterpret_cast<char *>(head), sizeof head);
-          if (!in || std::memcmp(magic, "POP1", 4) != 0 || head[0] == 0 || head[1] == 0 || head[0] > 1024 || head[1] > 1024) break;
-          apple.resize(static_cast<size_t>(head[0]) * head[1] * 4);
-          in.read(reinterpret_cast<char *>(apple.data()), static_cast<std::streamsize>(apple.size()));
-          if (!in) { apple.clear(); break; }
-          aw = static_cast<int>(head[0]); ah = static_cast<int>(head[1]);
-          break;
-        }
-        if (apple.empty()) { aw = ah = 128; apple = makeApplePixels(128); }
-        if (pl::modmenu::registerImage("rj_apple", std::span<const unsigned char>(apple), aw, ah)) {
-          found.push_back({"rj_apple", aw, ah});
-          mAppleImage = normalCount;
-        }
-      }
       {
         std::lock_guard<std::mutex> lock(mPopupImageMutex);
         mPopupImages = found;

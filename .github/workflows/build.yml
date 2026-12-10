@@ -45,8 +45,24 @@ jobs:
           shopt -s nullglob nocaseglob
           for f in clips_in/*.mp4 clips_in/*.mov clips_in/*.m4v clips_in/*.mkv clips_in/*.webm clips_in/*.avi; do
             name=$(basename "${f%.*}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_')
+            case "$name" in bad_apple|badapple|bad_apple_*) continue ;; esac   # the long Bad Apple!! video has its own step
             python3 tools/make_jsc.py "$f" "build_resources/$name.jsc" 360 24 --mp3 "build_resources/$name.mp3"
           done
+          ls -la build_resources
+      - name: Convert Bad Apple!! (small black/white movie and music)
+        run: |
+          mkdir -p build_resources
+          shopt -s nullglob nocaseglob
+          found=""
+          for f in clips_in/bad_apple.* clips_in/badapple.* videos/bad_apple.* videos/badapple.* bad_apple.* badapple.*; do
+            case "$f" in *.mp4|*.mov|*.m4v|*.mkv|*.webm|*.avi) found="$f"; break ;; esac
+          done
+          if [ -n "$found" ]; then
+            echo "Bad Apple video: $found"
+            python3 tools/make_bad_apple.py "$found" build_resources/bad_apple.bap build_resources/bad_apple.mp3
+          else
+            echo "No bad_apple video found: the Bad Apple character will be left out"
+          fi
           ls -la build_resources
       - name: Convert pop-up pictures (for DarkmanMint)
         run: |

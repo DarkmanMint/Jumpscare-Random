@@ -494,6 +494,8 @@ constexpr int kSpringtrap = 2;
 constexpr int kDarkman = 3;
 constexpr int kPuppet = 4;
 constexpr int kJudy = 5;
+constexpr int kBadApple = 6;               // the rarest one: a long movie window, music and a screen effect
+constexpr int kBadAppleChancePct = 3;      // out of 100, when the character is "Random"
 
 constexpr double kScareMs = 1500.0;  // placeholder jumpscare length (step 2: the real clip)
 constexpr double kFadeMs = 1000.0;
@@ -522,13 +524,14 @@ int parseCharacter(std::string_view v, int fallback) {
   if (t.find("Springtrap") != std::string::npos) return kSpringtrap;
   if (t.find("Darkman") != std::string::npos) return kDarkman;
   if (t.find("Puppet") != std::string::npos) return kPuppet;
+  if (t.find("Bad Apple") != std::string::npos) return kBadApple;
   if (t.find("Judy") != std::string::npos) return kJudy;
   if (t.find("Random") != std::string::npos) return kRandom;
   const char *p = t.c_str();
   char *end = nullptr;
   const long n = std::strtol(p, &end, 10);
   if (end == p || *end != '\0') return fallback;
-  return static_cast<int>(std::clamp<long>(n, 0, 5));
+  return static_cast<int>(std::clamp<long>(n, 0, 6));
 }
 
 // ARGB colour. If red looks blue in game, turn on "Swap red/blue" in the menu.
@@ -615,6 +618,7 @@ const char *displayName(int chara) {
     case kDarkman: return "DarkmanMint ";
     case kPuppet: return "The Puppet ";
     case kJudy: return "Judy ";
+    case kBadApple: return "Bad Apple!! ";
     default: return "";
   }
 }
@@ -833,7 +837,7 @@ constexpr GLenum TEXTURE_2D = 0x0DE1, RGBA = 0x1908, UNSIGNED_BYTE = 0x1401, TEX
                  CLAMP_TO_EDGE = 0x812F, FRAMEBUFFER = 0x8D40, READ_FRAMEBUFFER = 0x8CA8, DRAW_FRAMEBUFFER = 0x8CA9,
                  DRAW_FRAMEBUFFER_BINDING = 0x8CA6, READ_FRAMEBUFFER_BINDING = 0x8CAA, VERTEX_SHADER = 0x8B31,
                  FRAGMENT_SHADER = 0x8B30, COMPILE_STATUS = 0x8B81, LINK_STATUS = 0x8B82, CURRENT_PROGRAM = 0x8B8D,
-                 ACTIVE_TEXTURE = 0x84E0, TEXTURE0 = 0x84C0, TEXTURE1 = 0x84C1, TEXTURE_BINDING_2D = 0x8069, SAMPLER_BINDING = 0x8919,
+                 ACTIVE_TEXTURE = 0x84E0, TEXTURE0 = 0x84C0, TEXTURE1 = 0x84C1, TEXTURE2 = 0x84C2, R8 = 0x8229, RED = 0x1903, TEXTURE_BINDING_2D = 0x8069, SAMPLER_BINDING = 0x8919,
                  VERTEX_ARRAY_BINDING = 0x85B5, VIEWPORT = 0x0BA2, COLOR_WRITEMASK = 0x0C23, TRIANGLES = 0x0004,
                  BLEND = 0x0BE2, DEPTH_TEST = 0x0B71, SCISSOR_TEST = 0x0C11, CULL_FACE = 0x0B44,
                  STENCIL_TEST = 0x0B90, SAMPLE_ALPHA_TO_COVERAGE = 0x809E;
@@ -849,6 +853,7 @@ struct Gl {
   void (*TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *) = nullptr;
   void (*TexParameteri)(GLenum, GLenum, GLint) = nullptr;
   void (*CopyTexSubImage2D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei) = nullptr;
+  void (*TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *) = nullptr;
   void (*ActiveTexture)(GLenum) = nullptr;
   GLuint (*CreateShader)(GLenum) = nullptr;
   void (*ShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *) = nullptr;
@@ -886,6 +891,40 @@ inline long long steadyMs() {
 // True while the hook is really being called by the game's render thread.
 inline bool alive() { return !gBroken && steadyMs() - gSeenMs.load() < 800; }
 
+// A black/white picture (one byte per pixel) that the screen effect looks through: the Bad Apple!! frame.
+// The worker thread fills it; the render thread copies it to a texture when it changes.
+struct MaskBuffer {
+  std::mutex mutex;
+  std::vector<unsigned char> pixels;
+  int w = 0, h = 0;
+  std::atomic<unsigned> version{0};
+  void set(const std::vector<unsigned char> &p, int width, int height) {
+    std::lock_guard<std::mutex> lock(mutex);
+    pixels = p; w = width; h = height;
+    ++version;
+  }
+  void clear() {
+    std::lock_guard<std::mutex> lock(mutex);
+    pixels.clear(); w = h = 0;
+    ++version;
+  }
+  // Copies the newest picture into `out` if it changed since `seen`. Returns true when it did.
+  bool fetch(unsigned &seen, std::vector<unsigned char> &out, int &width, int &height) {
+    if (version.load() == seen) return false;
+    std::lock_guard<std::mutex> lock(mutex);
+    out = pixels; width = w; height = h;
+    seen = version.load();
+    return true;
+  }
+};
+inline MaskBuffer gMask;
+
+struct MaskUpload {
+  const unsigned char *pixels = nullptr;
+  int w = 0, h = 0;
+  bool fresh = false;  // changed since the last frame: upload it again
+};
+
 constexpr const char *kVertex = R"(#version 300 es
 out vec2 vUv;
 void main() {
@@ -898,6 +937,7 @@ constexpr const char *kFragment = R"(#version 300 es
 precision mediump float;
 uniform sampler2D uTex;
 uniform sampler2D uHist;
+uniform sampler2D uMask;
 uniform int uMode;
 uniform float uAmount;
 uniform float uFeed;
@@ -924,6 +964,12 @@ void main() {
     r = acc * (1.0 + 1.6 * uAmount) + vec3(0.30 * uAmount);
   }
   else if (uMode == 4) r = vec3(0.30 + 0.70 * l, 0.12 * l, 0.08 * l);
+  else if (uMode == 7) {
+    // Bad Apple!!: colours are inverted everywhere except inside the dark shapes of the video frame
+    float m = texture(uMask, vec2(vUv.x, 1.0 - vUv.y)).r;
+    m = smoothstep(0.35, 0.65, m);
+    r = mix(c, vec3(1.0) - c, m);
+  }
   else if (uMode == 5) {
     // blinding flash: everything over-exposed, with a soft glow around the bright parts
     vec3 glow = texture(uTex, vUv + vec2( 0.012,  0.012)).rgb + texture(uTex, vUv + vec2( 0.012, -0.012)).rgb
@@ -943,17 +989,17 @@ public:
   // Returns false if something went wrong (the caller then switches the effect off for good).
   // feedback (0..1) = how much of the previous output frame is kept: that is what smears things while the
   // camera turns (frame blending, like a camera shutter staying open).
-  bool draw(const Gl &g, const void *context, int w, int h, int mode, float amount, float feedback) {
+  bool draw(const Gl &g, const void *context, int w, int h, int mode, float amount, float feedback, const MaskUpload *mask = nullptr) {
     if (context != mContext) {  // new GL context (e.g. after the app was in the background): start fresh
       mContext = context;
-      mProgram = mTexture = mHistory = mVao = 0;
-      mW = mH = 0;
+      mProgram = mTexture = mHistory = mMask = mVao = 0;
+      mW = mH = mMaskW = mMaskH = 0;
       mHistoryValid = false;
     }
     if (!mProgram && !build(g)) return false;
     g.GetError();  // clear errors the game left behind, so we only see our own
 
-    GLint prog = 0, vao = 0, activeTex = 0, tex0 = 0, sampler0 = 0, tex1 = 0, sampler1 = 0, drawFb = 0, readFb = 0, vp[4] = {0, 0, 0, 0};
+    GLint prog = 0, vao = 0, activeTex = 0, tex0 = 0, sampler0 = 0, tex1 = 0, sampler1 = 0, tex2 = 0, sampler2 = 0, drawFb = 0, readFb = 0, vp[4] = {0, 0, 0, 0};
     GLboolean cm[4] = {1, 1, 1, 1};
     g.GetIntegerv(CURRENT_PROGRAM, &prog);
     g.GetIntegerv(VERTEX_ARRAY_BINDING, &vao);
@@ -968,6 +1014,9 @@ public:
     g.ActiveTexture(TEXTURE1);
     g.GetIntegerv(TEXTURE_BINDING_2D, &tex1);
     g.GetIntegerv(SAMPLER_BINDING, &sampler1);
+    g.ActiveTexture(TEXTURE2);
+    g.GetIntegerv(TEXTURE_BINDING_2D, &tex2);
+    g.GetIntegerv(SAMPLER_BINDING, &sampler2);
     const GLboolean blend = g.IsEnabled(BLEND), depth = g.IsEnabled(DEPTH_TEST), scissor = g.IsEnabled(SCISSOR_TEST),
                     cull = g.IsEnabled(CULL_FACE), stencil = g.IsEnabled(STENCIL_TEST), a2c = g.IsEnabled(SAMPLE_ALPHA_TO_COVERAGE);
 
@@ -976,6 +1025,23 @@ public:
     g.ColorMask(1, 1, 1, 1);
     g.BindFramebuffer(FRAMEBUFFER, 0);  // the picture that is about to be shown
     g.Viewport(0, 0, w, h);
+    g.ActiveTexture(TEXTURE2);          // unit 2 = the black/white picture the Bad Apple effect looks through
+    g.BindTexture(TEXTURE_2D, mMask);
+    g.BindSampler(2, 0);
+    if (mask && mask->pixels && mask->w > 0 && mask->h > 0 && mask->w % 4 == 0) {  // rows must be a multiple of 4 bytes
+      bool upload = mask->fresh;
+      if (mask->w != mMaskW || mask->h != mMaskH) {
+        g.TexImage2D(TEXTURE_2D, 0, static_cast<GLint>(R8), mask->w, mask->h, 0, RED, UNSIGNED_BYTE, nullptr);
+        g.TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, static_cast<GLint>(LINEAR));
+        g.TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, static_cast<GLint>(LINEAR));
+        g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, static_cast<GLint>(CLAMP_TO_EDGE));
+        g.TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, static_cast<GLint>(CLAMP_TO_EDGE));
+        mMaskW = mask->w;
+        mMaskH = mask->h;
+        upload = true;
+      }
+      if (upload) g.TexSubImage2D(TEXTURE_2D, 0, 0, 0, mask->w, mask->h, RED, UNSIGNED_BYTE, mask->pixels);
+    }
     g.ActiveTexture(TEXTURE1);          // unit 1 = the previous output frame
     g.BindTexture(TEXTURE_2D, mHistory);
     g.BindSampler(1, 0);
@@ -996,6 +1062,7 @@ public:
     g.UseProgram(mProgram);
     g.Uniform1i(mUTex, 0);
     g.Uniform1i(mUHist, 1);
+    g.Uniform1i(mUMask, 2);
     g.Uniform1i(mUMode, mode);
     g.Uniform1f(mUAmount, amount);
     g.Uniform1f(mUFeed, feed);
@@ -1013,6 +1080,9 @@ public:
     // put everything back exactly as the game had it
     g.BindVertexArray(static_cast<GLuint>(vao));
     g.UseProgram(static_cast<GLuint>(prog));
+    g.ActiveTexture(TEXTURE2);
+    g.BindTexture(TEXTURE_2D, static_cast<GLuint>(tex2));
+    g.BindSampler(2, static_cast<GLuint>(sampler2));
     g.ActiveTexture(TEXTURE1);
     g.BindTexture(TEXTURE_2D, static_cast<GLuint>(tex1));
     g.BindSampler(1, static_cast<GLuint>(sampler1));
@@ -1038,9 +1108,9 @@ public:
 
 private:
   const void *mContext = nullptr;
-  GLuint mProgram = 0, mTexture = 0, mHistory = 0, mVao = 0;
-  GLint mUTex = -1, mUHist = -1, mUMode = -1, mUAmount = -1, mUFeed = -1;
-  int mW = 0, mH = 0, mErrors = 0;
+  GLuint mProgram = 0, mTexture = 0, mHistory = 0, mMask = 0, mVao = 0;
+  GLint mUTex = -1, mUHist = -1, mUMask = -1, mUMode = -1, mUAmount = -1, mUFeed = -1;
+  int mW = 0, mH = 0, mMaskW = 0, mMaskH = 0, mErrors = 0;
   bool mHistoryValid = false;
 
   static void allocate(const Gl &g, GLenum unit, GLuint tex, int w, int h) {
@@ -1080,15 +1150,17 @@ private:
     if (!ok) return false;
     mUTex = g.GetUniformLocation(p, "uTex");
     mUHist = g.GetUniformLocation(p, "uHist");
+    mUMask = g.GetUniformLocation(p, "uMask");
     mUMode = g.GetUniformLocation(p, "uMode");
     mUAmount = g.GetUniformLocation(p, "uAmount");
     mUFeed = g.GetUniformLocation(p, "uFeed");
     g.GenTextures(1, &mTexture);
     g.GenTextures(1, &mHistory);
+    g.GenTextures(1, &mMask);
     g.GenVertexArrays(1, &mVao);
-    if (!mTexture || !mHistory || !mVao) return false;
+    if (!mTexture || !mHistory || !mMask || !mVao) return false;
     mProgram = p;
-    mW = mH = 0;
+    mW = mH = mMaskW = mMaskH = 0;
     mHistoryValid = false;
     return true;
   }
@@ -1119,7 +1191,7 @@ inline bool loadGl(Gl &g) {
   return load(g.GetIntegerv, "glGetIntegerv") && load(g.GetBooleanv, "glGetBooleanv") && load(g.IsEnabled, "glIsEnabled") &&
          load(g.Enable, "glEnable") && load(g.Disable, "glDisable") && load(g.GenTextures, "glGenTextures") &&
          load(g.BindTexture, "glBindTexture") && load(g.TexImage2D, "glTexImage2D") && load(g.TexParameteri, "glTexParameteri") &&
-         load(g.CopyTexSubImage2D, "glCopyTexSubImage2D") && load(g.ActiveTexture, "glActiveTexture") &&
+         load(g.CopyTexSubImage2D, "glCopyTexSubImage2D") && load(g.TexSubImage2D, "glTexSubImage2D") && load(g.ActiveTexture, "glActiveTexture") &&
          load(g.CreateShader, "glCreateShader") && load(g.ShaderSource, "glShaderSource") && load(g.CompileShader, "glCompileShader") &&
          load(g.GetShaderiv, "glGetShaderiv") && load(g.CreateProgram, "glCreateProgram") && load(g.AttachShader, "glAttachShader") &&
          load(g.LinkProgram, "glLinkProgram") && load(g.GetProgramiv, "glGetProgramiv") && load(g.UseProgram, "glUseProgram") &&
@@ -1152,8 +1224,18 @@ inline unsigned int swapDetour(void *dpy, void *surface) {
       const void *ctx = gGetContext();
       const bool sized = ctx && gQuerySurface(dpy, surface, 0x3057, &w) && gQuerySurface(dpy, surface, 0x3056, &h);  // EGL_WIDTH / EGL_HEIGHT
       if (sized && w >= 16 && h >= 16) {
+        static std::vector<unsigned char> maskCopy;
+        static int maskW = 0, maskH = 0;
+        static unsigned maskSeen = 0;
+        MaskUpload up;
+        if (mode == 7) {
+          up.fresh = gMask.fetch(maskSeen, maskCopy, maskW, maskH);
+          if (!maskCopy.empty() && maskW > 0 && maskH > 0 && maskCopy.size() == static_cast<size_t>(maskW) * maskH) {
+            up.pixels = maskCopy.data(); up.w = maskW; up.h = maskH;
+          }
+        }
         if (!gRenderer.draw(gGl, ctx, w, h, mode, static_cast<float>(gAmount.load()) / 100.f,
-                           static_cast<float>(gFeedback.load()) / 100.f)) gBroken = true;
+                           static_cast<float>(gFeedback.load()) / 100.f, mode == 7 ? &up : nullptr)) gBroken = true;
       }
     }
   }
@@ -1173,6 +1255,8 @@ struct PopupView {
   float titleH;           // height of the titlebar (the X button is a titleH x titleH square at its right end)
   int image;              // index of the picture to show, or -1 for the plain placeholder
   double ageMs;           // how long this pop-up has been on screen
+  int kind;               // 0 = usual pop-up, 1 = Bad Apple video window, 2 = Apple window (black and white styles)
+  bool closable;          // has an X that works
 };
 
 class PopupField {
@@ -1211,12 +1295,47 @@ public:
     }
   }
 
+  // Bad Apple!!: two black-and-white windows that drift slowly for the whole song. The video window cannot be
+  // closed; the Apple window can (its X works). `durationMs` = length of the song.
+  void spawnBadApple(std::mt19937 &rng, float screenW, float screenH, double nowMs, double durationMs, int appleImage) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mItems.clear();
+    for (int kind = 1; kind <= 2; ++kind) {
+      Item it;
+      it.kind = kind;
+      it.titleH = 0.07f * screenH;
+      if (kind == 1) {
+        const float bodyH = 0.44f * screenH;
+        it.w = bodyH * 4.f / 3.f + 16.f;
+        it.h = it.titleH + bodyH + 16.f;
+        it.closable = false;
+      } else {
+        it.h = 0.30f * screenH;
+        it.w = it.h;
+        it.image = appleImage;
+      }
+      it.screenW = screenW;
+      it.screenH = screenH;
+      it.x0 = std::uniform_real_distribution<float>(0.f, std::max(1.f, screenW - it.w))(rng);
+      it.y0 = std::uniform_real_distribution<float>(0.f, std::max(1.f, screenH - it.h))(rng);
+      const float speed = std::uniform_real_distribution<float>(kind == 1 ? 30.f : 45.f, kind == 1 ? 50.f : 70.f)(rng);
+      const float angle = std::uniform_real_distribution<float>(0.f, 6.2831853f)(rng);
+      it.vx = speed * std::cos(angle);
+      it.vy = speed * std::sin(angle);
+      if (std::fabs(it.vx) < 20.f) it.vx = it.vx < 0 ? -20.f : 20.f;
+      if (std::fabs(it.vy) < 20.f) it.vy = it.vy < 0 ? -20.f : 20.f;
+      it.spawnMs = nowMs;
+      it.lifeMs = durationMs;
+      mItems.push_back(it);
+    }
+  }
+
   // Pop-ups that are on screen right now.
   std::vector<PopupView> visible(double nowMs) {
     std::lock_guard<std::mutex> lock(mMutex);
     std::vector<PopupView> out;
     for (const auto &it : mItems) {
-      if (it.closed || nowMs < it.spawnMs || nowMs >= it.spawnMs + kLifeMs) continue;
+      if (it.closed || nowMs < it.spawnMs || nowMs >= it.spawnMs + it.lifeMs) continue;
       out.push_back(view(it, nowMs));
     }
     return out;
@@ -1231,7 +1350,7 @@ public:
   bool active(double nowMs) {
     std::lock_guard<std::mutex> lock(mMutex);
     for (const auto &it : mItems)
-      if (!it.closed && nowMs < it.spawnMs + kLifeMs) return true;
+      if (!it.closed && nowMs < it.spawnMs + it.lifeMs) return true;
     return false;
   }
 
@@ -1241,11 +1360,11 @@ public:
     std::lock_guard<std::mutex> lock(mMutex);
     for (size_t i = mItems.size(); i-- > 0;) {
       Item &it = mItems[i];
-      if (it.closed || nowMs < it.spawnMs || nowMs >= it.spawnMs + kLifeMs) continue;
+      if (it.closed || nowMs < it.spawnMs || nowMs >= it.spawnMs + it.lifeMs) continue;
       const PopupView v = view(it, nowMs);
       if (x < v.x || x > v.x + v.w || y < v.y || y > v.y + v.h) continue;
       const float pad = 0.25f * v.titleH;  // a forgiving X: fingers are bigger than buttons
-      if (x >= v.x + v.w - v.titleH - pad && y <= v.y + v.titleH + pad) it.closed = true;
+      if (it.closable && x >= v.x + v.w - v.titleH - pad && y <= v.y + v.titleH + pad) it.closed = true;
       return true;
     }
     return false;
@@ -1253,10 +1372,10 @@ public:
 
 private:
   struct Item {
-    float x0 = 0, y0 = 0, vx = 0, vy = 0, w = 0, h = 0, screenW = 0, screenH = 0;
-    double spawnMs = 0;
-    int image = -1;
-    bool closed = false;
+    float x0 = 0, y0 = 0, vx = 0, vy = 0, w = 0, h = 0, screenW = 0, screenH = 0, titleH = 0;
+    double spawnMs = 0, lifeMs = kLifeMs;
+    int image = -1, kind = 0;
+    bool closed = false, closable = true;
   };
   std::mutex mMutex;
   std::vector<Item> mItems;
@@ -1277,13 +1396,132 @@ private:
     v.h = it.h;
     v.x = bounce(it.x0 + it.vx * t, std::max(0.f, it.screenW - it.w));
     v.y = bounce(it.y0 + it.vy * t, std::max(0.f, it.screenH - it.h));
-    v.titleH = 0.16f * it.h;
+    v.titleH = it.titleH > 0.f ? it.titleH : 0.16f * it.h;
     v.image = it.image;
     v.ageMs = nowMs - it.spawnMs;
+    v.kind = it.kind;
+    v.closable = it.closable;
     return v;
   }
 };
 // END popups
+
+// BEGIN bap
+// ------------------------------------------------------------ the Bad Apple!! movie (black / white, 1 bit per pixel)
+// File made by tools/make_badapple.py: "BAP2", u16 w, u16 h, u16 fps, u16 levels (2), u32 frames, then the frames
+// (ceil(w*h/8) bytes each, row by row, most significant bit first, 1 = white).
+struct BapMovie {
+  int w = 0, h = 0, fps = 30, frames = 0;
+  std::vector<unsigned char> bits;
+
+  bool loaded() const { return frames > 0 && w > 0 && h > 0; }
+  size_t frameBytes() const { return (static_cast<size_t>(w) * static_cast<size_t>(h) + 7) / 8; }
+  double durationMs() const { return fps > 0 ? 1000.0 * frames / fps : 0.0; }
+  int frameAt(double ms) const {
+    if (!loaded()) return 0;
+    const int f = static_cast<int>(ms * fps / 1000.0);
+    return f < 0 ? 0 : (f >= frames ? frames - 1 : f);
+  }
+  bool white(int frame, int x, int y) const {
+    const size_t bit = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+    return (bits[static_cast<size_t>(frame) * frameBytes() + (bit >> 3)] >> (7 - (bit & 7))) & 1;
+  }
+
+  static bool load(const std::string &path, BapMovie &out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    char magic[4];
+    std::uint16_t head[4] = {};
+    std::uint32_t count = 0;
+    in.read(magic, 4);
+    in.read(reinterpret_cast<char *>(head), sizeof head);
+    in.read(reinterpret_cast<char *>(&count), sizeof count);
+    if (!in || std::memcmp(magic, "BAP2", 4) != 0 || head[3] != 2) return false;
+    BapMovie m;
+    m.w = head[0]; m.h = head[1]; m.fps = head[2]; m.frames = static_cast<int>(count);
+    if (m.w <= 0 || m.h <= 0 || m.w > 1024 || m.h > 1024 || m.fps <= 0 || m.frames <= 0 || m.frames > 100000) return false;
+    m.bits.resize(m.frameBytes() * static_cast<size_t>(m.frames));
+    in.read(reinterpret_cast<char *>(m.bits.data()), static_cast<std::streamsize>(m.bits.size()));
+    if (!in) return false;  // cut short: do not use a half movie
+    out = std::move(m);
+    return true;
+  }
+
+  // Calls fn(x0, y0, x1, y1) (pixel coordinates, x1/y1 exclusive) for rectangles that together cover exactly the
+  // white pixels of the frame. Equal runs in consecutive rows are merged into one taller rectangle.
+  template <class F> void whiteRects(int frame, F &&fn) const {
+    struct Run { int x0, x1, y0; };
+    std::vector<Run> open, next;
+    for (int y = 0; y < h; ++y) {
+      next.clear();
+      int x = 0;
+      while (x < w) {
+        while (x < w && !white(frame, x, y)) ++x;
+        if (x >= w) break;
+        const int start = x;
+        while (x < w && white(frame, x, y)) ++x;
+        Run r{start, x, y};
+        for (auto &o : open)
+          if (o.x0 == r.x0 && o.x1 == r.x1 && o.y0 >= 0) { r.y0 = o.y0; o.y0 = -1; break; }  // continues the run above
+        next.push_back(r);
+      }
+      for (const auto &o : open)
+        if (o.y0 >= 0) fn(o.x0, o.y0, o.x1, y);  // not continued: finished at the row above
+      open.swap(next);
+    }
+    for (const auto &o : open) fn(o.x0, o.y0, o.x1, h);
+  }
+
+  // One byte per pixel (white = 255, black = 0), row 0 = top: the picture the screen-effect shader reads.
+  void toGray(int frame, std::vector<unsigned char> &out) const {
+    out.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) out[static_cast<size_t>(y) * w + x] = white(frame, x, y) ? 255 : 0;
+  }
+};
+// END bap
+
+// BEGIN apple
+// ------------------------------------------------------------ the apple picture
+// A simple black-and-white apple (white with a black outline, a black stem and leaf) on a transparent background.
+// Used for the Bad Apple apple window unless the player's repo has its own apple.png.
+inline std::vector<unsigned char> makeApplePixels(int n) {
+  std::vector<unsigned char> px(static_cast<size_t>(n) * static_cast<size_t>(n) * 4, 0);
+  auto sample = [](float u, float v, float &gray, float &alpha) {
+    auto dist = [](float x, float y, float cx, float cy) { return std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy)); };
+    float sdf = std::min({dist(u, v, 0.40f, 0.58f) - 0.30f, dist(u, v, 0.60f, 0.58f) - 0.30f, dist(u, v, 0.50f, 0.70f) - 0.26f});
+    sdf = std::max(sdf, -(dist(u, v, 0.50f, 0.28f) - 0.09f));  // the little dip at the top
+    // leaf: a tilted ellipse
+    const float lx = (u - 0.64f) * std::cos(0.5f) + (v - 0.20f) * std::sin(0.5f);
+    const float ly = -(u - 0.64f) * std::sin(0.5f) + (v - 0.20f) * std::cos(0.5f);
+    const bool leaf = (lx * lx) / (0.13f * 0.13f) + (ly * ly) / (0.05f * 0.05f) <= 1.f;
+    const bool stem = u > 0.475f && u < 0.52f && v > 0.14f && v < 0.36f;
+    alpha = 0.f; gray = 255.f;
+    if (leaf || stem) { alpha = 1.f; gray = 0.f; return; }
+    if (sdf <= 0.f) {
+      alpha = 1.f;
+      if (sdf > -0.035f) gray = 0.f;                                   // outline
+      else if (dist(u, v, 0.34f, 0.50f) < 0.07f) gray = 215.f;         // soft shine
+    }
+  };
+  for (int y = 0; y < n; ++y)
+    for (int x = 0; x < n; ++x) {
+      float g = 0.f, a = 0.f;
+      for (int sy = 0; sy < 3; ++sy)
+        for (int sx = 0; sx < 3; ++sx) {
+          float gg, aa;
+          sample((x + (sx + 0.5f) / 3.f) / n, (y + (sy + 0.5f) / 3.f) / n, gg, aa);
+          g += gg * aa; a += aa;
+        }
+      unsigned char *p = &px[(static_cast<size_t>(y) * n + x) * 4];
+      const float cover = a / 9.f;
+      const unsigned char v = static_cast<unsigned char>(a > 0.f ? g / a + 0.5f : 0.f);
+      p[0] = p[1] = p[2] = v;
+      p[3] = static_cast<unsigned char>(cover * 255.f + 0.5f);
+    }
+  return px;
+}
+// END apple
 
 // BEGIN guard
 // ------------------------------------------------------------ crash guard
@@ -1347,7 +1585,7 @@ SavedSettings readSettings(const std::filesystem::path &path) {
     if (eq == std::string::npos) continue;
     const std::string key = line.substr(0, eq);
     const std::string value = line.substr(eq + 1);
-    if (key == kCharKey) s.character = std::clamp(parseInt(value, s.character), 0, 5);
+    if (key == kCharKey) s.character = std::clamp(parseInt(value, s.character), 0, 6);
     else if (key == kIntervalKey) s.interval = std::clamp(parseInt(value, s.interval), 5, 300);
     else if (key == kChanceKey) s.chance = std::clamp(parseInt(value, s.chance), 0, 100);
     else if (key == kEffectKey) s.effect = std::clamp(parseInt(value, s.effect), 5, 120);
@@ -1430,7 +1668,7 @@ public:
             .defaultEnabled(false)
             .onToggle(onModuleToggle)
             .config(kCharKey, "Character", pl::modmenu::ConfigType::Radio,
-                    std::to_string(mChar.load()), "Random,Foxy,Springtrap,DarkmanMint,Puppet,Judy")
+                    std::to_string(mChar.load()), "Random,Foxy,Springtrap,DarkmanMint,Puppet,Judy,Bad Apple!!")
             .config(kIntervalKey, "Check every (seconds)", pl::modmenu::ConfigType::SliderInt,
                     std::to_string(mInterval.load()), "5", "300")
             .config(kChanceKey, "Chance per check (%)", pl::modmenu::ConfigType::SliderInt,
@@ -1475,6 +1713,7 @@ public:
     }
     startWorker();
     loadPopupImages();
+    loadBadApple();
     return true;
   }
 
@@ -1501,6 +1740,10 @@ public:
   std::atomic_bool mScramble{false};      // DarkmanMint effect is running: keys, clicks and buttons blocked
   KeyFilter mKeys;
   PopupField mPopups;
+  BapMovie mBap;                               // the Bad Apple!! movie (read-only once mBapReady is true)
+  std::atomic_bool mBapReady{false};
+  std::string mBapAudio;                       // path of bad_apple.mp3 ("" = no sound)
+  std::atomic_int mAppleImage{-1};             // index of the apple picture in mPopupImages
   struct PopupImage { std::string id; int w = 0, h = 0; };
   std::mutex mPopupImageMutex;
   std::vector<PopupImage> mPopupImages;        // pictures found in resources/popup_N.pop
@@ -1737,8 +1980,42 @@ private:
     mBlockedText = keyboardOrMouse ? "Blocked - keys: " + keys + (mMouseBlock ? " | mouse clicks" : "") : std::string();
   }
 
+  // "Random" picks one of the five clips; Bad Apple only comes up now and then (and only if its data is there).
+  int pickRandomChara(std::mt19937 &rng) {
+    if (mBapReady && std::uniform_int_distribution<int>(1, 100)(rng) <= kBadAppleChancePct) return kBadApple;
+    return std::uniform_int_distribution<int>(kFoxy, kJudy)(rng);
+  }
+
+  // Bad Apple!!: no jumpscare clip. The movie window and the apple appear, the music starts, and the effect runs
+  // for exactly as long as the movie.
+  void startBadApple(std::mt19937 &rng) {
+    const auto hud = pl::modmenu::getHudSurfaceSize();
+    mPopups.spawnBadApple(rng, hud.width > 0 ? hud.width : 1600.f, hud.height > 0 ? hud.height : 720.f,
+                          glfx::steadyMs(), mBap.durationMs(), mAppleImage.load());
+    if (!mBapAudio.empty()) mAudio.start(mBapAudio);
+  }
+
+  void loadBadApple() {
+    std::thread([this] {
+      const std::string dir = moduleDir();
+      for (const char *rel : {"/resources/", "/"}) {
+        const std::string base = dir + rel;
+        if (!fileExists(base + "bad_apple.bap")) continue;
+        BapMovie m;
+        if (!BapMovie::load(base + "bad_apple.bap", m)) break;
+        mBap = std::move(m);
+        mBapAudio = fileExists(base + "bad_apple.mp3") ? base + "bad_apple.mp3" : std::string();
+        mBapReady = true;
+        getSelf().getLogger().info("Bad Apple!! loaded");
+        return;
+      }
+      getSelf().getLogger().info("Bad Apple!! data not found: that character is left out");
+    }).detach();
+  }
+
   // Draws the pop-ups that are on screen right now (on top of everything else).
-  void appendPopupCommands(std::vector<pl::modmenu::DrawCommand> &cmds, double nowMs, bool swap) {
+  void appendPopupCommands(std::vector<pl::modmenu::DrawCommand> &cmds, double nowMs, bool swap,
+                           const BapMovie *movie = nullptr, int movieFrame = 0) {
     const auto views = mPopups.visible(nowMs);
     if (views.empty()) return;
     std::vector<PopupImage> images;
@@ -1747,6 +2024,7 @@ private:
       images = mPopupImages;
     }
     for (const auto &v : views) {
+      if (v.kind == 1 || v.kind == 2) { appendBwPopup(cmds, v, images, movie, movieFrame, swap); continue; }
       cmds.push_back(rect(v.x + 6.f, v.y + 6.f, v.w, v.h, argb(swap, 90, 0, 0, 0)));               // shadow
       cmds.push_back(rect(v.x, v.y, v.w, v.h, argb(swap, 250, 236, 236, 242)));                      // window
       cmds.push_back(rect(v.x, v.y, v.w, v.titleH, argb(swap, 255, 40, 60, 140)));                   // title bar
@@ -1769,6 +2047,41 @@ private:
       }
       const double left = 1.0 - std::min(1.0, v.ageMs / PopupField::kLifeMs);   // thin bar: time until it vanishes
       cmds.push_back(rect(v.x, v.y + v.h - 8.f, static_cast<float>(v.w * left), 8.f, argb(swap, 255, 240, 160, 40)));
+    }
+  }
+
+  // The Bad Apple look: white window, black frame and title bar. Kind 1 plays the movie (no way to close it),
+  // kind 2 shows the apple (has an X).
+  void appendBwPopup(std::vector<pl::modmenu::DrawCommand> &cmds, const PopupView &v, const std::vector<PopupImage> &images,
+                     const BapMovie *movie, int movieFrame, bool swap) {
+    const uint32_t black = argb(swap, 255, 0, 0, 0), white = argb(swap, 255, 255, 255, 255);
+    cmds.push_back(rect(v.x - 3.f, v.y - 3.f, v.w + 6.f, v.h + 6.f, black));                        // frame
+    cmds.push_back(rect(v.x, v.y, v.w, v.h, white));                                                // window
+    cmds.push_back(rect(v.x, v.y, v.w, v.titleH, black));                                           // title bar
+    cmds.push_back(label(v.x + 0.3f * v.titleH, v.y + 0.12f * v.titleH, 0.7f * v.titleH, white, v.kind == 1 ? "Bad Apple!!" : "Apple"));
+    if (v.closable) {
+      cmds.push_back(rect(v.x + v.w - v.titleH + 2.f, v.y + 2.f, v.titleH - 4.f, v.titleH - 4.f, white));   // X button
+      cmds.push_back(label(v.x + v.w - 0.72f * v.titleH, v.y + 0.06f * v.titleH, 0.78f * v.titleH, black, "X"));
+    }
+    const float bx = v.x + 8.f, by = v.y + v.titleH + 8.f, bw = v.w - 16.f, bh = v.h - v.titleH - 16.f;
+    if (v.kind == 1) {
+      cmds.push_back(rect(bx, by, bw, bh, black));                                                  // the dark of the movie
+      if (movie && movie->loaded()) {
+        const float sx = bw / static_cast<float>(movie->w), sy = bh / static_cast<float>(movie->h);
+        movie->whiteRects(movieFrame, [&](int x0, int y0, int x1, int y1) {
+          cmds.push_back(rect(bx + x0 * sx, by + y0 * sy, (x1 - x0) * sx + 0.6f, (y1 - y0) * sy + 0.6f, white));
+        });
+      }
+    } else if (v.image >= 0 && static_cast<size_t>(v.image) < images.size() && images[static_cast<size_t>(v.image)].w > 0) {
+      const PopupImage &im = images[static_cast<size_t>(v.image)];
+      const float scale = std::min(bw / im.w, bh / im.h);
+      pl::modmenu::DrawCommand img;
+      img.type = pl::modmenu::DrawCommandType::Image;
+      img.w = im.w * scale; img.h = im.h * scale;
+      img.x = bx + (bw - img.w) / 2.f; img.y = by + (bh - img.h) / 2.f;
+      img.color = 0xFFFFFFFFu;
+      img.imageId = im.id;
+      cmds.push_back(img);
     }
   }
 
@@ -1799,11 +2112,37 @@ private:
         if (!pl::modmenu::registerImage(id, std::span<const unsigned char>(pixels), w, h)) break;
         found.push_back({id, w, h});
       }
+      const int normalCount = static_cast<int>(found.size());   // DarkmanMint only picks from these
+      {
+        // The apple for the Bad Apple window: apple.pop (from an apple.png in the repo), or the built-in drawing.
+        std::vector<unsigned char> apple;
+        int aw = 0, ah = 0;
+        for (const char *rel : {"/resources/", "/"}) {
+          const std::string ap = dir + rel + "apple.pop";
+          if (!fileExists(ap)) continue;
+          std::ifstream in(ap, std::ios::binary);
+          char magic[4];
+          std::uint32_t head[2] = {};
+          in.read(magic, 4);
+          in.read(reinterpret_cast<char *>(head), sizeof head);
+          if (!in || std::memcmp(magic, "POP1", 4) != 0 || head[0] == 0 || head[1] == 0 || head[0] > 1024 || head[1] > 1024) break;
+          apple.resize(static_cast<size_t>(head[0]) * head[1] * 4);
+          in.read(reinterpret_cast<char *>(apple.data()), static_cast<std::streamsize>(apple.size()));
+          if (!in) { apple.clear(); break; }
+          aw = static_cast<int>(head[0]); ah = static_cast<int>(head[1]);
+          break;
+        }
+        if (apple.empty()) { aw = ah = 128; apple = makeApplePixels(128); }
+        if (pl::modmenu::registerImage("rj_apple", std::span<const unsigned char>(apple), aw, ah)) {
+          found.push_back({"rj_apple", aw, ah});
+          mAppleImage = normalCount;
+        }
+      }
       {
         std::lock_guard<std::mutex> lock(mPopupImageMutex);
         mPopupImages = found;
       }
-      mPopupImageCount = static_cast<int>(found.size());
+      mPopupImageCount = normalCount;
       getSelf().getLogger().info(found.empty() ? "Pop-ups: no pictures found, using the plain placeholder" : "Pop-up pictures loaded");
     }).detach();
   }
@@ -1913,6 +2252,8 @@ private:
     Phase phase = Phase::Idle;
     int chara = kFoxy;
     bool flipRound = false;  // this DarkmanMint round also turns the screen upside-down
+    std::vector<unsigned char> bapMask;  // the movie frame being shown, as the shader wants it
+    int bapFrame = -1;
     int nextChara = 0;       // who appears next (picked early so the clip can be loaded in advance)
     Clip clip;               // clip being played (clip.frames == 0 -> placeholder flash)
     double scareMs = kScareMs;
@@ -1924,6 +2265,7 @@ private:
     while (mRunning) {
       if (mReset.exchange(false)) {
         waitingForClip = false;  // a fresh start never begins with a leftover "waiting"
+        glfx::gMask.clear();
         phase = Phase::Idle;
         phaseStart = clock::now();
         nextChara = 0;
@@ -1940,9 +2282,10 @@ private:
         switch (phase) {
           case Phase::Idle: {
             // Decide early who comes next and load that clip while we wait.
-            const int wanted = mChar.load();
+            const int chosen = mChar.load();
+            const int wanted = (chosen == kBadApple && !mBapReady) ? kFoxy : chosen;  // no Bad Apple files: use Foxy
             if (nextChara == 0 || (wanted != kRandom && nextChara != wanted)) {
-              nextChara = wanted == kRandom ? std::uniform_int_distribution<int>(kFoxy, kJudy)(rng) : wanted;
+              nextChara = wanted == kRandom ? pickRandomChara(rng) : wanted;
               preloadClip(nextChara);
             }
             const bool testNow = mTestNow.exchange(false);
@@ -1961,13 +2304,25 @@ private:
             if (trigger) {
               chara = nextChara;
               nextChara = 0;
+              if (mChar.load() == kBadApple && !mBapReady) {  // picked by hand but its files are missing (Foxy plays instead)
+                std::lock_guard<std::mutex> lock(mSurveyMutex);
+                mSurveyMsg = "Bad Apple!! data not found";
+                mSurveyPathsMsg = "Add bad_apple.mp4 (in video.zip or videos/) to the repo and build again.";
+                mSurveyMsgUntil = nowMs() + 8000;
+              }
               clip = Clip{};
               scareMs = kScareMs;
               if (getClip(chara, clip) && clip.frames > 0) {
                 scareMs = 1000.0 * clip.frames / clip.fps;
                 if (!clip.audioPath.empty()) mAudio.start(clip.audioPath);  // returns once the sound is playing
               }
-              phase = Phase::Scare;
+              if (chara == kBadApple) {  // no jumpscare clip: straight into the long effect
+                startBadApple(rng);
+                bapFrame = -1;
+                phase = Phase::Effect;
+              } else {
+                phase = Phase::Scare;
+              }
               phaseStart = clock::now();  // the picture starts together with the sound
             }
             break;
@@ -2008,16 +2363,31 @@ private:
           }
 
           case Phase::Effect: {
-            const double totalMs = mEffect.load() * 1000.0;
+            const double totalMs = chara == kBadApple ? mBap.durationMs() : mEffect.load() * 1000.0;
             if (sinceMs >= totalMs) {
               // Effect over: back to normal, and the chance count restarts from zero.
+              if (chara == kBadApple) {
+                mAudio.stop();
+                glfx::gMask.clear();
+                mPopups.clear();
+              }
               phase = Phase::Idle;
               phaseStart = now;
               break;
             }
             const double leftMs = totalMs - sinceMs;
             const bool useGl = mGl.load() && glfx::alive();  // the real thing, if the hook is really running
-            if (chara == kSpringtrap) {
+            if (chara == kBadApple) {
+              // Bad Apple!!: the picture is inverted everywhere except inside the dark shapes of the movie frame
+              // (the frame is sent to the screen-effect hook every time it changes).
+              const int f = mBap.frameAt(sinceMs);
+              if (f != bapFrame) {
+                bapFrame = f;
+                mBap.toGray(f, bapMask);
+                glfx::gMask.set(bapMask, mBap.w, mBap.h);
+              }
+              if (useGl) { glMode = 7; glAmt = 100; }
+            } else if (chara == kSpringtrap) {
               // Springtrap: the blur creeps in over the first 2.5 seconds (never faster), holds at full strength,
               // then eases off over the last 1.5 seconds. While the camera turns, part of the last frame stays on screen.
               const double ramp = std::min(1.0, sinceMs / kBlurRampMs);
@@ -2062,8 +2432,9 @@ private:
 
       }
 
-      if (mActive && phase == Phase::Effect && chara == kDarkman) {
-        appendPopupCommands(cmds, static_cast<double>(glfx::steadyMs()), mSwapRB.load());
+      if (mActive && phase == Phase::Effect && (chara == kDarkman || chara == kBadApple)) {
+        appendPopupCommands(cmds, static_cast<double>(glfx::steadyMs()), mSwapRB.load(),
+                            chara == kBadApple ? &mBap : nullptr, bapFrame < 0 ? 0 : bapFrame);
       } else {
         mPopups.clear();
       }
